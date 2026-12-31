@@ -65,6 +65,7 @@ struct Options {
 
 fn parse_args(args: Vec<str>) -> Options {
     let mode = "lint".clone()
+    let mode_seen = "".clone()
     let files = Vec.new<str>()
     let config = LintConfig.default()
     let error = "".clone()
@@ -72,12 +73,20 @@ fn parse_args(args: Vec<str>) -> Options {
     loop {
         if i >= args.len() { break }
         let arg = args[i].clone()
-        if arg == "--format" {
-            mode = "format".clone()
-        } else if arg == "--write" || arg == "-w" {
-            mode = "write".clone()
-        } else if arg == "--check" {
-            mode = "check".clone()
+        if arg == "--format" || arg == "--write" || arg == "-w" || arg == "--check" {
+            let wanted = if arg == "--format" {
+                "format".clone()
+            } else if arg == "--check" {
+                "check".clone()
+            } else {
+                "write".clone()
+            }
+            if !mode_seen.is_empty() && mode_seen != wanted {
+                error = "conflicting modes: --${mode_seen} and --${wanted}"
+                break
+            }
+            mode_seen = wanted.clone()
+            mode = wanted
         } else if arg == "--allow-todo" {
             config.allow_todo = true
         } else if arg == "--no-unused" {
@@ -128,21 +137,39 @@ fn parse_args(args: Vec<str>) -> Options {
     if error.is_empty() && mode == "write" && files.is_empty() {
         error = "--write needs at least one FILE".clone()
     }
+    if error.is_empty() {
+        let dashes: u64 = 0
+        let d: u64 = 0
+        loop {
+            if d >= files.len() { break }
+            if files[d] == "-" { dashes = dashes + 1 }
+            d = d + 1
+        }
+        if dashes > 1 {
+            error = "stdin (-) may be given at most once".clone()
+        } else if dashes == 1 && mode == "write" {
+            error = "--write cannot write stdin (-)".clone()
+        }
+    }
     Options { mode, files, config, error }
 }
 
 fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out(usage()) ?? ()
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("bloodstack-lint ${VERSION}\n") ?? ()
+        return 0
+    }
     let i: u64 = 0
     loop {
         if i >= args.len() { break }
-        if args[i] == "--help" || args[i] == "-h" {
-            std.sys.Stdio.write_out(usage()) ?? ()
-            return 0
-        }
-        if args[i] == "--version" {
-            std.sys.Stdio.write_out("bloodstack-lint ${VERSION}\n") ?? ()
-            return 0
+        if args[i] == "--help" || args[i] == "-h" || args[i] == "--version" {
+            std.sys.Stdio.eprintln("bloodstack-lint: ${args[i]} must be the only argument")
+            return 2
         }
         i = i + 1
     }
@@ -186,13 +213,15 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     loop {
         if f >= opts.files.len() { break }
         let path = opts.files[f].clone()
-        let input = match read_file(path) {
+        let input = match if path == "-" { read_stdin() } else { read_file(path) } {
             .Ok(text) => text,
             .Err(msg) => {
                 std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
                 return 2
             }
         }
+        if path == "-" { path = "<stdin>".clone() }
+        if path == "-" { path = "<stdin>".clone() }
         if opts.mode == "format" {
             std.sys.Stdio.write_out(format_with(input, opts.config)) ?? ()
         } else if opts.mode == "write" {
