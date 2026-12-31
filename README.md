@@ -131,6 +131,7 @@ The public surface:
 | `tokenize_capped`, `token_texts_capped` | capped tokenizer entry points |
 | `is_clean_capped` | capped clean check |
 | `input_within_cap`, `effective_input_cap`, `MAX_INPUT_BYTES` | the input cap itself (32 MiB hard ceiling) |
+| `MAX_DIAGNOSTICS_PER_RULE` | report bound per rule per file (100 plus one summary) |
 | `lint_with_mode`, `LineLengthMode` | line length by codepoints or display width |
 | `display_width`, `display_width_with_tab` | terminal column width of text |
 
@@ -164,7 +165,7 @@ layer and always on in the CLI.
 | `line-too-long` | warning | lines longer than `max_line_length` codepoints, or display columns with `--display-width` / `LineLengthMode.DisplayWidth` |
 | `trailing-whitespace` | warning | spaces or tabs at the end of a line |
 | `tab-indentation` | warning | tabs in leading indentation |
-| `todo-comment` | warning | `TODO`, `FIXME`, `XXX`, or `HACK` in a comment, matched case-insensitively and through combining-mark, invisible, tag-character, digit, separator (`T.O.D.O`, `T-O-D-O`, `TO_DO`), and homoglyph spellings (Cyrillic, Greek, Armenian, Cherokee, Coptic, accented, small-caps, modifier and subscript letters, fullwidth, circled, squared and negative squared, regional-indicator, letterlike, and mathematical alphanumeric) |
+| `todo-comment` | warning | `TODO`, `FIXME`, `XXX`, or `HACK` in a comment, matched case-insensitively and through combining-mark, invisible, tag-character, digit (including fullwidth, circled, superscript, subscript, mathematical, and segmented digit forms, and the decimal digits of every other script), separator (`T.O.D.O`, `T-O-D-O`, `TO_DO`), and homoglyph spellings (Cyrillic, Greek, Armenian, Cherokee, Coptic, Lisu, Georgian, Runic, Gothic, Old Italic, Canadian syllabic, accented, small-caps, modifier and subscript letters, fullwidth, circled, squared and negative squared, regional-indicator, letterlike, mathematical alphanumeric, Deseret, Osage, Adlam, Warang Citi, Vithkuqi, Old Hungarian, Hanifi Rohingya, Shavian, Medefaidrin, Glagolitic, Osmanya, Todhri, Garay, Beria Erfe, NKo, and Tifinagh, the capital rams horn, Latin and modifier letters with hook, stroke, curl, tail, and palatal or retroflex marks, and phonetic vowel forms); digit spellings also fold through other number forms whose value is a leet digit (ancient, enclosed, dingbat, and yangqin forms); Unicode punctuation (astral script punctuation included), every Unicode symbol (mathematical, currency, modifier, and other symbols, astral ones included), private-use and unassigned characters, arrows, box lines, and fullwidth, halfwidth, and small-form punctuation separate marker letters like their ASCII shapes; Indic, Arabic, Hebrew, and every other combining mark attaches to the letter before it instead of breaking a marker |
 | `brace-spacing` | warning | `{` glued to the previous token, or a word glued to `}` |
 | `unneeded-semicolon` | warning | semicolons, which Blood does not need |
 | `blank-lines` | warning | more than `max_blank_lines` blank lines in a row |
@@ -173,7 +174,7 @@ layer and always on in the CLI.
 | `unterminated-string` | error | a string or character literal with no closing quote (plain and byte strings may span lines; only EOF leaves one unterminated) |
 | `block-comment` | error | a `/* ... */` span, which Blood does not have; write each line as a `//` comment (the span is still one token, so its contents reach no code rule) |
 | `non-ascii-identifier` | error | a non-ASCII character in code, where the compiler requires ASCII outside strings and comments |
-| `unicode-control` | error or warning | bidirectional embedding, override, or isolate controls anywhere in the source (error); zero-width and invisible characters (including word joiner, soft hyphen, combining grapheme joiner, and tag characters), direction marks, or a byte order mark away from the start of the file (warning); a ZWJ joining two emoji or following a virama and a ZWNJ between joiner-script letters are grapheme orthography, not reported; adjacent characters with the same verdict coalesce into one diagnostic naming the run length, and a line reports at most twenty plus a summary of the rest |
+| `unicode-control` | error or warning | bidirectional embedding, override, or isolate controls anywhere in the source (error); zero-width and invisible characters (including word joiner, invisible operators, deprecated and other format characters, soft hyphen, combining grapheme joiner, tag characters, hangul fillers, line and paragraph separators, noncharacters in any plane, and a variation selector after an ordinary letter), direction marks, control characters (escape, C1, and friends; one diagnostic per line naming the count), or a byte order mark away from the start of the file (warning); a ZWJ joining two emoji or following a virama, a ZWNJ between joiner-script letters, and a variation selector in an emoji, keycap, or ideograph sequence are grapheme orthography, not reported; adjacent characters with the same verdict coalesce into one diagnostic naming the run length, and a line reports at most twenty plus a summary of the rest |
 
 Rules run on the token stream, so markers inside strings and comments
 never trigger code rules: a `TODO` inside a string literal is fine, and
@@ -204,7 +205,17 @@ independently. `unused-function` stays a whole-source reference
 count and opt-in: a private helper called from another file of the
 same package looks unreferenced in its own file. A name in a
 diagnostic message is truncated past 64 characters, so a very long
-identifier cannot flood the report.
+identifier cannot flood the report. The report itself is bounded
+per rule per file: the first `MAX_DIAGNOSTICS_PER_RULE` (100)
+diagnostics of each rule are reported at their positions and the
+rest fold into one summary per rule naming how many more there
+were, at the highest suppressed severity, so a diagnostic per
+line for a megabyte cannot flood the report and an error past
+the cap is never hidden behind warnings. Generation is bounded
+too: each rule buffers at most a thousand diagnostics while
+scanning and counts the rest into the same summary, so a hostile
+file does not build and sort a diagnostic per line before the
+report cap applies.
 
 Line length counts codepoints by default. The optional
 display-width mode counts terminal columns instead: wide and

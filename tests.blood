@@ -969,10 +969,21 @@ test "negative many diagnostics sort in order" {
         src.push(";\n")
         i = i + 1
     }
+    // Sorted in order, then capped per rule: the first
+    // hundred positions plus a summary at the first
+    // suppressed position naming the rest.
     let diags = lint(src)
-    assert diags.len() == 2000
+    assert diags.len() == MAX_DIAGNOSTICS_PER_RULE + 1
     assert diags[0].line == 1
-    assert diags[1999].line == 2000
+    assert diags[99].line == 100
+    assert diags[100].line == 101
+    assert diags[100].message.contains("1900 more in this file")
+    let d: u64 = 1
+    loop {
+        if d >= diags.len() { break }
+        assert diags[d].line > diags[d - 1].line
+        d = d + 1
+    }
 }
 
 test "negative line length limit is capped" {
@@ -1692,4 +1703,865 @@ test "negative unicode diagnostics are capped per line" {
     bidi.push("\n")
     assert count_rule(bidi, "unicode-control") == 21
     assert severity_of(bidi, "unicode-control") == "error"
+}
+
+// ---------- differential hardening (round 6) ----------
+
+test "negative confusable marker spellings round six" {
+    // Lisu glyphs are Latin capitals in shape.
+    assert has_rule("// \u{a4d4}\u{a4f3}\u{a4d3}\u{a4f3} x\n",
+        "todo-comment")
+    assert has_rule("// \u{a4dd}\u{a4f2}\u{a4eb}\u{a4df}\u{a4f0} x\n",
+        "todo-comment")
+    assert has_rule("// \u{a4e6}\u{a4ee}\u{a4da}\u{a4d7} x\n",
+        "todo-comment")
+    // Georgian Mtavruli capitals.
+    assert has_rule("// \u{1ca2}\u{1c9d}\u{1c93}\u{1c9d} x\n",
+        "todo-comment")
+    assert has_rule("// \u{1cb6}\u{1c98}\u{1cae}\u{1c9b}\u{1c94} x\n",
+        "todo-comment")
+    assert has_rule("// \u{1cb0}\u{1c90}\u{1caa}\u{1c99} x\n",
+        "todo-comment")
+    // Armenian, Greek tonos, and Cyrillic extended lookalikes.
+    assert has_rule("// \u{54f}\u{555}D\u{555} x\n", "todo-comment")
+    assert has_rule("// \u{586}I\u{56d}\u{574}E x\n",
+        "todo-comment")
+    assert has_rule("// F\u{38a}XM\u{388} x\n", "todo-comment")
+    assert has_rule("// F\u{406}XM\u{401} x\n", "todo-comment")
+    assert has_rule("// \u{4ac}\u{41e}D\u{41e} x\n", "todo-comment")
+    assert has_rule("// \u{41d}\u{410}\u{421}\u{4a0} x\n",
+        "todo-comment")
+    // Latin extended, letterlike, Canadian, and Coptic forms.
+    assert has_rule("// T\u{d8}D\u{d8} x\n", "todo-comment")
+    assert has_rule("// TO\u{d0}O x\n", "todo-comment")
+    assert has_rule("// H\u{c6}CK x\n", "todo-comment")
+    assert has_rule("// \u{2109}IXME x\n", "todo-comment")
+    assert has_rule("// HA\u{212d}K x\n", "todo-comment")
+    assert has_rule("// T\u{1405}D\u{1405} x\n", "todo-comment")
+    assert has_rule("// \u{166d}\u{166d}\u{166d} x\n",
+        "todo-comment")
+    assert has_rule("// \u{2ca6}\u{2c90}\u{2c86}\u{2c90} x\n",
+        "todo-comment")
+    assert has_rule("// \u{2c9c}\u{2c9c}\u{2c9c} x\n",
+        "todo-comment")
+    assert has_rule("// 7ODO x\n", "todo-comment")
+}
+
+test "negative separator marker spellings round six" {
+    // Fullwidth punctuation separates like its ASCII shape.
+    assert has_rule("// T\u{ff1a}O\u{ff1a}D\u{ff1a}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{ff1b}O\u{ff1b}D\u{ff1b}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{ff0c}O\u{ff0c}D\u{ff0c}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{ff5c}O\u{ff5c}D\u{ff5c}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{ff0a}O\u{ff0a}D\u{ff0a}O x\n",
+        "todo-comment")
+    // Halfwidth stops, small forms, ellipsis, and low lines.
+    assert has_rule("// T\u{ff61}O\u{ff61}D\u{ff61}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{ff65}O\u{ff65}D\u{ff65}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{fe52}O\u{fe52}D\u{fe52}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2026}O\u{2026}D\u{2026}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{fe4d}O\u{fe4d}D\u{fe4d}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2571}O\u{2571}D\u{2571}O x\n",
+        "todo-comment")
+    // Ordinary prose with fullwidth punctuation stays clean.
+    assert !has_rule("// what to do\u{ff1a} next\n", "todo-comment")
+    assert !has_rule("// photo\u{ff0e}dog here\n", "todo-comment")
+}
+
+test "negative invisible and control spellings round six" {
+    // Invisible operators, deprecated format characters,
+    // Mongolian free variation selectors, interlinear
+    // annotation anchors, and hangul fillers.
+    assert has_rule("// a\u{2061}b\n", "unicode-control")
+    assert has_rule("// a\u{2064}b\n", "unicode-control")
+    assert has_rule("// a\u{206a}b\n", "unicode-control")
+    assert has_rule("// a\u{206f}b\n", "unicode-control")
+    assert has_rule("// a\u{180b}b\n", "unicode-control")
+    assert has_rule("// a\u{fff9}b\n", "unicode-control")
+    assert has_rule("// a\u{3164}b\n", "unicode-control")
+    assert has_rule("// a\u{ffa0}b\n", "unicode-control")
+    // A variation selector after an ordinary letter splits it,
+    // in both the basic and supplement ranges, and the split
+    // marker is still reported.
+    assert has_rule("// T\u{fe0f}ODO x\n", "unicode-control")
+    assert has_rule("// T\u{e0100}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{e0100}ODO x\n", "unicode-control")
+    // Control characters: escape, C1, vertical tab, delete.
+    assert has_rule("// a\u{1b}[31mb\n", "unicode-control")
+    assert has_rule("// a\u{9b}31mb\n", "unicode-control")
+    assert has_rule("// a\u{b}b\n", "unicode-control")
+    assert has_rule("// a\u{7f}b\n", "unicode-control")
+    assert has_rule("// T\u{85}ODO x\n", "todo-comment")
+    // Emoji presentation, keycap, and ideograph variation
+    // sequences are grapheme orthography, not invisible splits.
+    assert lint("// \u{2764}\u{fe0f} \u{a9}\u{fe0f}\n").is_empty()
+    assert lint("// 1\u{fe0f}\u{20e3}\n").is_empty()
+    assert lint("// \u{845b}\u{e0100}\n").is_empty()
+}
+
+test "negative diagnostics are capped per rule per file" {
+    // A marker per line cannot flood the report: the first
+    // hundred diagnostics plus one summary naming the rest.
+    let src = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 150 { break }
+        src.push("// TODO x\n")
+        i = i + 1
+    }
+    assert count_rule(src, "todo-comment")
+    == MAX_DIAGNOSTICS_PER_RULE + 1
+    let diags = lint(src)
+    let found = false
+    let d: u64 = 0
+    loop {
+        if d >= diags.len() { break }
+        if diags[d].message.contains("50 more in this file") {
+            found = true
+        }
+        d = d + 1
+    }
+    assert found
+    // The per-line unicode cap composes with the per-file cap:
+    // one invisible character per line is still bounded.
+    let uni = "".clone()
+    i = 0
+    loop {
+        if i >= 150 { break }
+        uni.push("// a\u{200b}b\n")
+        i = i + 1
+    }
+    assert count_rule(uni, "unicode-control")
+    == MAX_DIAGNOSTICS_PER_RULE + 1
+    // A suppressed bidirectional error keeps its summary at
+    // error severity, and another rule's flood cannot crowd
+    // this rule out of the report.
+    let bidi = "".clone()
+    i = 0
+    loop {
+        if i >= 150 { break }
+        bidi.push("// a\u{202e}b\n")
+        i = i + 1
+    }
+    let bdiags = lint(bidi)
+    let summary_error = false
+    d = 0
+    loop {
+        if d >= bdiags.len() { break }
+        if bdiags[d].message.contains("more in this file")
+        && bdiags[d].severity == "error"
+        {
+            summary_error = true
+        }
+        d = d + 1
+    }
+    assert summary_error
+    src.push("// a\u{202e}b\n")
+    assert count_rule(src, "unicode-control") == 1
+    assert severity_of(src, "unicode-control") == "error"
+    // Many bindings of one name stay bounded too.
+    let same = "".clone()
+    i = 0
+    loop {
+        if i >= 300 { break }
+        same.push("let a = 1\n")
+        i = i + 1
+    }
+    assert count_rule(same, "unused-variable")
+    == MAX_DIAGNOSTICS_PER_RULE + 1
+}
+
+// ---------- differential hardening (round 7) ----------
+
+test "negative confusable marker spellings round seven" {
+    // Runic, Gothic, and Old Italic glyphs are the marker
+    // letters in older dress.
+    assert has_rule("// ᛏᛟᛞᛟ x
+",
+        "todo-comment")
+    assert has_rule(
+        "// \u{16a0}\u{16c1}\u{16ea}\u{16d7}\u{16d6} x\n",
+        "todo-comment")
+    assert has_rule("// \u{16ba}\u{16a8}\u{16b2}\u{16b4} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{10344}\u{10349}\u{10333}\u{10349} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{10346}\u{10339}\u{10347}\u{1033c}\u{10334} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{10315}\u{1030f}\u{10303}\u{1030f} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{10307}\u{10300}\u{10302}\u{1030a} x\n",
+        "todo-comment")
+    // Armenian capitals and the other Georgian cases beside
+    // the forms earlier rounds covered.
+    assert has_rule("// \u{54f}\u{555}\u{534}\u{555} x\n",
+        "todo-comment")
+    assert has_rule("// \u{540}\u{531}\u{549}\u{554} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{556}\u{53b}\u{53d}\u{544}\u{535} x\n",
+        "todo-comment")
+    assert has_rule("// \u{10b2}\u{10ad}\u{10a3}\u{10ad} x\n",
+        "todo-comment")
+    assert has_rule("// \u{10e2}\u{10dd}\u{10d3}\u{10dd} x\n",
+        "todo-comment")
+    assert has_rule("// \u{10f0}\u{10d0}\u{10ea}\u{10d9} x\n",
+        "todo-comment")
+    // Cherokee small letters and Canadian syllabic shapes.
+    assert has_rule("// \u{aba6}\u{ab73}\u{ab70}\u{ab73} x\n",
+        "todo-comment")
+    assert has_rule("// \u{144e}\u{1405}\u{141f}\u{1405} x\n",
+        "todo-comment")
+    assert has_rule("// H\u{140a}CK x\n", "todo-comment")
+    assert has_rule("// FIXM\u{1401} x\n", "todo-comment")
+    assert has_rule("// FIX\u{14aa}E x\n", "todo-comment")
+    // Digit spellings in shape-preserving forms.
+    assert has_rule("// T\u{ff10}D\u{ff10} x\n", "todo-comment")
+    assert has_rule("// T\u{24ea}D\u{24ea} x\n", "todo-comment")
+    assert has_rule("// T\u{2070}D\u{2070} x\n", "todo-comment")
+    assert has_rule("// T\u{2080}D\u{2080} x\n", "todo-comment")
+    assert has_rule("// T\u{1d7ce}D\u{1d7ce} x\n",
+        "todo-comment")
+    assert has_rule("// T\u{1fbf0}D\u{1fbf0} x\n",
+        "todo-comment")
+    assert has_rule("// \u{247a}ODO x\n", "todo-comment")
+    assert has_rule("// H\u{2463}CK x\n", "todo-comment")
+    assert has_rule("// F\u{2460}XME x\n", "todo-comment")
+    assert has_rule("// FIXM\u{2462} x\n", "todo-comment")
+    // Turned and remaining Latin, Greek, and Cyrillic forms,
+    // circle shapes for O, and cross shapes for X.
+    assert has_rule("// \u{287}ODO x\n", "todo-comment")
+    assert has_rule("// HAC\u{29e} x\n", "todo-comment")
+    assert has_rule("// \u{a786}ODO x\n", "todo-comment")
+    assert has_rule("// HA\u{a792}K x\n", "todo-comment")
+    assert has_rule("// T\u{3f4}D\u{3f4} x\n", "todo-comment")
+    assert has_rule("// FIXM\u{4d8} x\n", "todo-comment")
+    assert has_rule("// T\u{b0}D\u{b0} x\n", "todo-comment")
+    assert has_rule("// T\u{a9}D\u{a9} x\n", "todo-comment")
+    assert has_rule("// T\u{25cb}D\u{25cb} x\n", "todo-comment")
+    assert has_rule("// \u{2573}\u{2573}\u{2573} x\n",
+        "todo-comment")
+    assert has_rule("// \u{2a2f}\u{2a2f}\u{2a2f} x\n",
+        "todo-comment")
+}
+
+test "negative separator marker spellings round seven" {
+    // General punctuation: curly quotes, primes, daggers,
+    // angle quotes, and their neighbours.
+    assert has_rule("// T\u{2019}O\u{2019}D\u{2019}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{201d}O\u{201d}D\u{201d}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2032}O\u{2032}D\u{2032}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2020}O\u{2020}D\u{2020}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2039}O\u{2039}D\u{2039}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{203b}O\u{203b}D\u{203b}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{203d}O\u{203d}D\u{203d}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{203e}O\u{203e}D\u{203e}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2053}O\u{2053}D\u{2053}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2055}O\u{2055}D\u{2055}O x\n",
+        "todo-comment")
+    // Arrows and mathematical operators beside the ASCII ones.
+    assert has_rule("// T\u{2192}O\u{2192}D\u{2192}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{27a1}O\u{27a1}D\u{27a1}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2b95}O\u{2b95}D\u{2b95}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2216}O\u{2216}D\u{2216}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2217}O\u{2217}D\u{2217}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2223}O\u{2223}D\u{2223}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2236}O\u{2236}D\u{2236}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{223c}O\u{223c}D\u{223c}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2248}O\u{2248}D\u{2248}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2260}O\u{2260}D\u{2260}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{22c6}O\u{22c6}D\u{22c6}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{22ee}O\u{22ee}D\u{22ee}O x\n",
+        "todo-comment")
+    // Script punctuation stops and marks.
+    assert has_rule("// T\u{a1}O\u{a1}D\u{a1}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{a6}O\u{a6}D\u{a6}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{f7}O\u{f7}D\u{f7}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{37e}O\u{37e}D\u{37e}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{589}O\u{589}D\u{589}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{5c3}O\u{5c3}D\u{5c3}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{60c}O\u{60c}D\u{60c}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{61b}O\u{61b}D\u{61b}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{61f}O\u{61f}D\u{61f}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{701}O\u{701}D\u{701}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{964}O\u{964}D\u{964}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{104b}O\u{104b}D\u{104b}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{1362}O\u{1362}D\u{1362}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{16eb}O\u{16eb}D\u{16eb}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{1735}O\u{1735}D\u{1735}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{17d4}O\u{17d4}D\u{17d4}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{1803}O\u{1803}D\u{1803}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{1944}O\u{1944}D\u{1944}O x\n",
+        "todo-comment")
+    // Box lines, stars, brackets, supplemental punctuation,
+    // CJK stops and brackets, vertical forms, and super- and
+    // subscript operators.
+    assert has_rule("// T\u{2500}O\u{2500}D\u{2500}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2502}O\u{2502}D\u{2502}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2605}O\u{2605}D\u{2605}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2731}O\u{2731}D\u{2731}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2768}O\u{2768}D\u{2768}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{27e8}O\u{27e8}D\u{27e8}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2e17}O\u{2e17}D\u{2e17}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{2e3a}O\u{2e3a}D\u{2e3a}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{3001}O\u{3001}D\u{3001}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{300c}O\u{300c}D\u{300c}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{301c}O\u{301c}D\u{301c}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{fe12}O\u{fe12}D\u{fe12}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{207a}O\u{207a}D\u{207a}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{208b}O\u{208b}D\u{208b}O x\n",
+        "todo-comment")
+    // Ordinary prose with the same punctuation stays clean.
+    assert !has_rule("// what to do\u{2019} next\n",
+        "todo-comment")
+    assert !has_rule("// photo\u{3001}dog here\n",
+        "todo-comment")
+    assert !has_rule("// go to \u{2192} do it next\n",
+        "todo-comment")
+}
+
+test "negative invisible and combining spellings round seven" {
+    // The remaining format characters, line and paragraph
+    // separators, specials, and noncharacters are invisible
+    // splits, and a marker split by one is still reported.
+    assert has_rule("// a\u{600}b\n", "unicode-control")
+    assert has_rule("// a\u{6dd}b\n", "unicode-control")
+    assert has_rule("// a\u{70f}b\n", "unicode-control")
+    assert has_rule("// a\u{890}b\n", "unicode-control")
+    assert has_rule("// a\u{8e2}b\n", "unicode-control")
+    assert has_rule("// a\u{2028}b\n", "unicode-control")
+    assert has_rule("// a\u{2029}b\n", "unicode-control")
+    assert has_rule("// a\u{110bd}b\n", "unicode-control")
+    assert has_rule("// a\u{13430}b\n", "unicode-control")
+    assert has_rule("// a\u{1bca0}b\n", "unicode-control")
+    assert has_rule("// a\u{1d173}b\n", "unicode-control")
+    assert has_rule("// a\u{fff1}b\n", "unicode-control")
+    assert has_rule("// a\u{fdd0}b\n", "unicode-control")
+    assert has_rule("// a\u{fffe}b\n", "unicode-control")
+    assert has_rule("// T\u{600}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{2028}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{2029}ODO x\n", "todo-comment")
+    // Combining blocks outside the vowel-sign systems split
+    // a marker invisibly and add no display column.
+    assert has_rule("// T\u{2de0}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{2cef}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{a66f}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{fb1e}ODO x\n", "todo-comment")
+    assert display_width("a\u{2de0}") == 1
+    assert display_width("a\u{2028}b") == 2
+}
+
+// ---------- differential hardening (round 8) ----------
+
+test "negative confusable marker spellings round eight" {
+    // Deseret, Osage, and Adlam spell the marker in their own
+    // letters, capital and small.
+    assert has_rule(
+        "// \u{10413}\u{10404}\u{10414}\u{10404} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{1043b}\u{1042c}\u{1043c}\u{1042c} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{104c8}\u{104c2}\u{104cd}\u{104c2} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{104f0}\u{104ea}\u{104f5}\u{104ea} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{1e91a}\u{1e90c}\u{1e901}\u{1e90c} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{1e93c}\u{1e92e}\u{1e923}\u{1e92e} x\n",
+        "todo-comment")
+    // Warang Citi, Vithkuqi, Old Hungarian, and Hanifi
+    // Rohingya beside them.
+    assert has_rule(
+        "// \u{118b5}\u{118a9}\u{118b4}\u{118a9} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{1058e}\u{10587}\u{10575}\u{10587} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{10ca6}\u{10c9b}\u{10c87}\u{10c9b} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{10d03}\u{10d21}\u{10d0a}\u{10d21} x\n",
+        "todo-comment")
+    // The other marker letters in those scripts, and the
+    // modifier and subscript Cyrillic and Latin forms.
+    assert has_rule(
+        "// \u{10410}\u{10408}\u{10415}\u{10417} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{1e90a}\u{1e90b}\u{10592}\u{1e903}\u{1e909} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{1e040}\u{1e03c}\u{1e034}\u{1e03c} x\n",
+        "todo-comment")
+    assert has_rule("// \u{10796}ACK x\n", "todo-comment")
+    assert has_rule("// HAC\u{1df03} x\n", "todo-comment")
+    // Ordinary words in the same scripts stay clean.
+    assert !has_rule("// \u{10410}\u{10407}\u{10422}\u{10422}\u{10404} x\n",
+        "todo-comment")
+    assert !has_rule("// \u{1e916}\u{1e909}\u{1e902}\u{1e902}\u{1e90c} x\n",
+        "todo-comment")
+}
+
+test "negative decimal digit marker spellings round eight" {
+    // Decimal digits of other scripts are the leet digits they
+    // are: Arabic-Indic, extended Arabic-Indic, Devanagari,
+    // Bengali, Thai, Myanmar, Khmer, and Mongolian zero.
+    assert has_rule("// T\u{660}D\u{660} x\n", "todo-comment")
+    assert has_rule("// T\u{6f0}D\u{6f0} x\n", "todo-comment")
+    assert has_rule("// T\u{966}D\u{966} x\n", "todo-comment")
+    assert has_rule("// T\u{9e6}D\u{9e6} x\n", "todo-comment")
+    assert has_rule("// T\u{e50}D\u{e50} x\n", "todo-comment")
+    assert has_rule("// T\u{1040}D\u{1040} x\n", "todo-comment")
+    assert has_rule("// T\u{17e0}D\u{17e0} x\n", "todo-comment")
+    assert has_rule("// T\u{1810}D\u{1810} x\n", "todo-comment")
+    // Astral decimal blocks too: Osmanya and Adlam zero.
+    assert has_rule("// T\u{104a0}D\u{104a0} x\n",
+        "todo-comment")
+    assert has_rule("// T\u{1e950}D\u{1e950} x\n",
+        "todo-comment")
+    // One, three, four, and seven in another script fold like
+    // the ASCII leet digits.
+    assert has_rule("// F\u{661}XME x\n", "todo-comment")
+    assert has_rule("// FIXM\u{663} x\n", "todo-comment")
+    assert has_rule("// H\u{664}CK x\n", "todo-comment")
+    assert has_rule("// \u{667}ODO x\n", "todo-comment")
+    assert has_rule("// F\u{9e7}XME x\n", "todo-comment")
+    assert has_rule("// \u{9ed}ODO x\n", "todo-comment")
+    // Ordinary numbers in the same scripts stay clean.
+    assert !has_rule("// room \u{661}\u{662}\u{663} x\n",
+        "todo-comment")
+    assert !has_rule("// \u{966}\u{967}\u{968} items\n",
+        "todo-comment")
+}
+
+test "negative astral punctuation and private use round eight" {
+    // Astral script punctuation separates marker letters like
+    // the BMP punctuation of round seven.
+    assert has_rule(
+        "// T\u{10100}O\u{10100}D\u{10100}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{1039f}O\u{1039f}D\u{1039f}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{10857}O\u{10857}D\u{10857}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{10a50}O\u{10a50}D\u{10a50}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{11047}O\u{11047}D\u{11047}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{111c5}O\u{111c5}D\u{111c5}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{11c41}O\u{11c41}D\u{11c41}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{16a6e}O\u{16a6e}D\u{16a6e}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{16af5}O\u{16af5}D\u{16af5}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{1bc9f}O\u{1bc9f}D\u{1bc9f}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{1da87}O\u{1da87}D\u{1da87}O x\n",
+        "todo-comment")
+    assert has_rule(
+        "// T\u{1e95e}O\u{1e95e}D\u{1e95e}O x\n",
+        "todo-comment")
+    // BMP punctuation beside the round-seven list, and Hebrew
+    // punctuation, separate the same way.
+    assert has_rule("// T\u{5c6}O\u{5c6}D\u{5c6}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{589}ODO x\n", "todo-comment")
+    // A private-use character joins marker letters as an
+    // unknown visible glyph, in every private-use plane.
+    assert has_rule("// T\u{e000}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{e000}O\u{e000}D\u{e000}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{f8ff}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{f0000}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{10fffd}ODO x\n", "todo-comment")
+    // Ordinary prose with the same characters stays clean, and
+    // a private-use icon in a string is not a control.
+    assert !has_rule("// what to do\u{10100} next\n",
+        "todo-comment")
+    assert !has_rule("// icon \u{e000} here\n", "todo-comment")
+    assert !has_rule("let s = \"\u{e000}\"\n", "unicode-control")
+}
+
+test "negative combining spellings round eight" {
+    // Indic nonspacing marks and spacing vowel signs attach to
+    // the letter before them instead of breaking the marker.
+    assert has_rule("// T\u{901}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{93c}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{941}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{93e}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{93f}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{94b}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{982}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{9c1}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{b3e}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{bbe}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{d3e}ODO x\n", "todo-comment")
+    // Arabic, Syriac, and Hebrew points beside the ones
+    // earlier rounds covered.
+    assert has_rule("// T\u{6df}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{6e7}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{8d3}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{731}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{5b0}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{5c1}ODO x\n", "todo-comment")
+    // Astral combining marks too.
+    assert has_rule("// T\u{11001}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{11100}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1e944}ODO x\n", "todo-comment")
+    // A noncharacter at the end of an astral plane is an
+    // invisible split like U+FFFE.
+    assert has_rule("// a\u{1fffe}b\n", "unicode-control")
+    assert has_rule("// T\u{1fffe}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{10ffff}ODO x\n", "todo-comment")
+    // Nonspacing marks add no display column; a spacing vowel
+    // sign keeps its own.
+    assert display_width("a\u{901}") == 1
+    assert display_width("a\u{6df}") == 1
+    assert display_width("a\u{93e}") == 2
+    // Ordinary Indic prose stays clean.
+    assert !has_rule("// \u{915}\u{93e} \u{916}\u{93e}\n",
+        "todo-comment")
+}
+
+test "negative diagnostics are bounded at generation" {
+    // Past the generation buffer the report is still the
+    // first hundred positions plus one summary naming the
+    // exact remainder, so a marker per line for a megabyte
+    // neither floods the report nor builds a diagnostic per
+    // line before the report cap applies.
+    let src = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 1500 { break }
+        src.push("// TODO x\n")
+        i = i + 1
+    }
+    assert count_rule(src, "todo-comment")
+    == MAX_DIAGNOSTICS_PER_RULE + 1
+    let diags = lint(src)
+    assert diags[100].line == 101
+    assert diags[100].message.contains("1400 more in this file")
+    // A suppressed bidirectional error past the buffer keeps
+    // its summary at error severity with the exact count.
+    let bidi = "".clone()
+    i = 0
+    loop {
+        if i >= 1500 { break }
+        bidi.push("// a\u{202e}b\n")
+        i = i + 1
+    }
+    assert count_rule(bidi, "unicode-control")
+    == MAX_DIAGNOSTICS_PER_RULE + 1
+    let bdiags = lint(bidi)
+    assert bdiags[100].severity == "error"
+    assert bdiags[100].message.contains("1400 more in this file")
+    // Interleaved unicode phases past the buffer: control
+    // characters from the line scan and an invisible character
+    // from the unicode scan still fold into one exact summary.
+    let mixed = "// a\u{200b}\u{1b}b\n".clone()
+    i = 0
+    loop {
+        if i >= 1199 { break }
+        mixed.push("// a\u{1b}b\n")
+        i = i + 1
+    }
+    assert count_rule(mixed, "unicode-control")
+    == MAX_DIAGNOSTICS_PER_RULE + 1
+    let mdiags = lint(mixed)
+    assert mdiags[100].message.contains("1101 more in this file")
+}
+
+test "negative symbol separators round nine" {
+    // Every symbol category separates marker letters like
+    // punctuation does: mathematical, currency, modifier, and
+    // other symbols, astral ones included, beside the stars
+    // and arrows earlier rounds covered. A symbol that folds
+    // to a letter still folds first.
+    assert has_rule("// T\u{2200}O\u{2200}D\u{2200}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{20ac}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{b4}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1f600}O\u{1f600}D\u{1f600}O x\n",
+        "todo-comment")
+    assert has_rule("// T\u{1ecb0}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{2ffc}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1cc00}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1cec0}ODO x\n", "todo-comment")
+    assert has_rule("// H\u{20ac}ACK x\n", "todo-comment")
+    // A non-ASCII space is still a prose space, so a
+    // marker spaced with one stays clean like a marker
+    // spaced with an ordinary space.
+    assert !has_rule("// T\u{a0}O\u{a0}D\u{a0}O x\n",
+        "todo-comment")
+    // Ordinary prose with the same characters stays clean.
+    assert !has_rule("// what to do \u{1f600} next\n",
+        "todo-comment")
+    assert !has_rule("// price \u{20ac}5 to do\n", "todo-comment")
+    assert !has_rule("// to\u{a0}do next\n", "todo-comment")
+}
+
+test "negative phonetic and bicameral spellings round nine" {
+    // The phonetic alphabet beside Deseret: Shavian letters
+    // read as the marker they spell.
+    assert has_rule(
+        "// \u{10451}\u{10474}\u{1045b}\u{10474} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{10451}\u{1046a}\u{1045b}\u{1046a} x\n",
+        "todo-comment")
+    // The remaining bicameral alphabets: Medefaidrin and
+    // Glagolitic, capital and small.
+    assert has_rule(
+        "// \u{16e48}\u{16e5d}\u{16e59}\u{16e5d} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{16e68}\u{16e7d}\u{16e79}\u{16e7d} x\n",
+        "todo-comment")
+    assert has_rule("// \u{2c15}\u{2c11}\u{2c04}\u{2c11} x\n",
+        "todo-comment")
+    assert has_rule("// \u{2c45}\u{2c41}\u{2c34}\u{2c41} x\n",
+        "todo-comment")
+    // Osmanya letters beside its digits.
+    assert has_rule(
+        "// \u{10482}\u{10499}\u{10486}\u{10499} x\n",
+        "todo-comment")
+    // Latin letters whose base is a marker letter, with hook,
+    // stroke, curl, tail, and palatal or retroflex marks,
+    // beside the accented forms earlier rounds covered, and
+    // the phonetic vowel forms beside schwa and open e.
+    assert has_rule("// HA\u{187}K x\n", "todo-comment")
+    assert has_rule("// \u{191}\u{197}X\u{271}\u{246} x\n",
+        "todo-comment")
+    assert has_rule("// FI\u{1d8d}ME x\n", "todo-comment")
+    assert has_rule("// T\u{252}D\u{252} x\n", "todo-comment")
+    assert has_rule("// FIXM\u{258} x\n", "todo-comment")
+    assert has_rule("// \u{2b1}ACK x\n", "todo-comment")
+    // Ordinary words in the same scripts stay clean.
+    assert !has_rule(
+        "// \u{10450}\u{10467}\u{10465} x\n", "todo-comment")
+    assert !has_rule("// \u{2c00}\u{2c16}\u{2c0c} x\n",
+        "todo-comment")
+}
+
+test "negative other number forms round nine" {
+    // Number forms beside the decimal digits: a character
+    // whose numeric value is a leet digit folds like that
+    // digit, in ancient and enclosed forms alike.
+    assert has_rule("// T\u{24ff}D\u{24ff} x\n", "todo-comment")
+    assert has_rule("// F\u{2776}XME x\n", "todo-comment")
+    assert has_rule("// FIXM\u{136b} x\n", "todo-comment")
+    assert has_rule("// H\u{136c}CK x\n", "todo-comment")
+    assert has_rule("// \u{136f}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{3007}D\u{3007} x\n", "todo-comment")
+    assert has_rule("// H\u{2163}CK x\n", "todo-comment")
+    assert has_rule("// F\u{3021}XME x\n", "todo-comment")
+    assert has_rule(
+        "// T\u{1d2c0}D\u{1d2c0} x\n", "todo-comment")
+    assert has_rule(
+        "// T\u{1d2e0}D\u{1d2e0} x\n", "todo-comment")
+    assert has_rule("// T\u{1018a}D\u{1018a} x\n",
+        "todo-comment")
+    // Ordinary numbers in the same forms stay clean.
+    assert !has_rule("// room \u{2163} x\n", "todo-comment")
+    assert !has_rule("// \u{1369}\u{136a} items\n",
+        "todo-comment")
+}
+
+test "negative unicode seventeen spellings round nine" {
+    // Decimal digits of the scripts added after Unicode
+    // 15.0 fold like every other decimal zero.
+    assert has_rule("// T\u{10d40}D\u{10d40} x\n",
+        "todo-comment")
+    assert has_rule("// T\u{116d0}D\u{116d0} x\n",
+        "todo-comment")
+    assert has_rule("// T\u{11bf0}D\u{11bf0} x\n",
+        "todo-comment")
+    assert has_rule("// T\u{11de0}D\u{11de0} x\n",
+        "todo-comment")
+    assert has_rule("// T\u{16130}D\u{16130} x\n",
+        "todo-comment")
+    assert has_rule("// T\u{16d70}D\u{16d70} x\n",
+        "todo-comment")
+    assert has_rule("// T\u{1ccf0}D\u{1ccf0} x\n",
+        "todo-comment")
+    assert has_rule("// T\u{1e5f1}D\u{1e5f1} x\n",
+        "todo-comment")
+    // The bicameral alphabets added after Unicode 15.0:
+    // Todhri, Garay, and Beria Erfe.
+    assert has_rule(
+        "// \u{105e2}\u{105da}\u{105c6}\u{105da} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{10d5d}\u{10d4c}\u{10d5a}\u{10d4c} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{16eb5}\u{16eaf}\u{16ea2}\u{16eaf} x\n",
+        "todo-comment")
+    // Combining marks and punctuation of the new scripts
+    // attach and separate like their older neighbours.
+    assert has_rule("// T\u{10d69}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{113bb}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{11b60}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1611e}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1e6e3}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{113b8}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1612a}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{10d6e}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1b4e}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{16d6d}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1e5ff}ODO x\n", "todo-comment")
+    assert display_width("a\u{10d69}") == 1
+    assert display_width("a\u{113b8}") == 2
+    // Ordinary prose in the new scripts stays clean.
+    assert !has_rule("// \u{105c0}\u{105c2} x\n",
+        "todo-comment")
+}
+
+test "negative unassigned separators round ten" {
+    // An unassigned codepoint (Unicode Cn, private use
+    // aside) has no glyph but the notdef box, so it joins
+    // marker letters as an unknown visible separator the
+    // way a private-use character does, in the BMP, the
+    // astral planes, and the unassigned planes alike.
+    assert has_rule("// T\u{378}ODO x\n", "todo-comment")
+    assert has_rule(
+        "// T\u{378}O\u{378}D\u{378}O x\n", "todo-comment")
+    assert has_rule("// T\u{590}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{1bfff}ODO x\n", "todo-comment")
+    assert has_rule("// T\u{40000}ODO x\n", "todo-comment")
+    assert has_rule("// H\u{e01f0}ACK x\n", "todo-comment")
+    // Ordinary prose with the same characters stays clean,
+    // and a non-ASCII space is still a prose space.
+    assert !has_rule("// what\u{378}to do next\n",
+        "todo-comment")
+    assert !has_rule("// go\u{378}home next\n", "todo-comment")
+    assert !has_rule("// T\u{2003}O\u{2003}D\u{2003}O x\n",
+        "todo-comment")
+    assert !has_rule("// to\u{2003}do next\n", "todo-comment")
+}
+
+test "negative unicameral alphabet spellings round ten" {
+    // NKo is a unicameral alphabet: its letters read as
+    // the consonants and vowels they name.
+    assert has_rule(
+        "// \u{7d5}\u{7d0}\u{7d8}\u{7d0} x\n", "todo-comment")
+    assert has_rule(
+        "// \u{7d5}\u{7cf}\u{7d8}\u{7cf} x\n", "todo-comment")
+    assert has_rule(
+        "// \u{7dd}\u{7cc}X\u{7e1}\u{7cb} x\n", "todo-comment")
+    assert has_rule(
+        "// \u{7e4}\u{7ca}C\u{7de} x\n", "todo-comment")
+    // Tifinagh likewise, base letters and their emphatic
+    // and regional variants alike.
+    assert has_rule(
+        "// \u{2d5c}\u{2d67}\u{2d37}\u{2d67} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{2d5f}\u{2d67}\u{2d39}\u{2d67} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{2d3c}\u{2d49}X\u{2d4e}\u{2d66} x\n",
+        "todo-comment")
+    assert has_rule(
+        "// \u{2d40}\u{2d30}C\u{2d3d} x\n", "todo-comment")
+    // Ordinary words in the same scripts stay clean.
+    assert !has_rule("// \u{7ca}\u{7d3}\u{7ca} x\n",
+        "todo-comment")
+    assert !has_rule("// \u{2d30}\u{2d31}\u{2d54} x\n",
+        "todo-comment")
+}
+
+test "negative latin extended d and yangqin round ten" {
+    // The capital rams horn added after Unicode 15.0 is
+    // the capital of the phonetic vowel beside open o.
+    assert has_rule("// T\u{a7cb}D\u{a7cb} x\n",
+        "todo-comment")
+    // A yangqin sign whose numeric value is one folds
+    // like the leet digit one, beside the other number
+    // forms.
+    assert has_rule("// F\u{16ff4}XME x\n", "todo-comment")
+    // Ordinary prose with the same characters stays clean.
+    assert !has_rule("// room \u{16ff4} x\n", "todo-comment")
+    assert !has_rule("// \u{a7cb} x\n", "todo-comment")
 }
