@@ -1,23 +1,23 @@
 # Example
 
 `messy.txt` is a small piece of Blood source with a few style problems.
-From the package root, lint it:
+From this directory, lint it:
 
 ```bash
-blood run -- examples/messy.txt
+blood run -- messy.txt
 ```
 
 ```text
-examples/messy.txt:3:14: warning [brace-spacing] put a space before `{`
-examples/messy.txt:5:5: warning [unused-variable] variable `unused_thing` is never used
-examples/messy.txt:5:21: warning [trailing-whitespace] trailing whitespace
-examples/messy.txt:6:4: warning [todo-comment] TODO comment left in source
+messy.txt:3:14: warning [brace-spacing] put a space before `{`
+messy.txt:5:5: warning [unused-variable] variable `unused_thing` is never used
+messy.txt:5:21: warning [trailing-whitespace] trailing whitespace
+messy.txt:6:4: warning [todo-comment] TODO comment left in source
 ```
 
 The exit status is 1 because diagnostics were reported. Format it:
 
 ```bash
-blood run -- --format examples/messy.txt
+blood run -- --format messy.txt
 ```
 
 ```blood

@@ -90,10 +90,78 @@ test "tokenizer operators" {
 }
 
 test "tokenizer unterminated string" {
+    // A plain string may span lines, so an unclosed one runs to
+    // EOF as one unterminated token; the next line is string
+    // content, never code tokens.
     let tokens = tokenize("let s = \"open\nlet t = 1")
+    assert tokens.len() == 4
     assert tokens[3].kind == TokenKind.StringLit
     assert !tokens[3].terminated
+    assert tokens[3].text == "\"open\nlet t = 1"
+}
+
+test "tokenizer multiline plain and byte strings are one token" {
+    let src = "let s = \"er\nr: $${m}\"\nlet b = b\"x\ny\"\nlet t = 1\n"
+    let tokens = tokenize(src)
+    assert tokens[3].kind == TokenKind.StringLit
+    assert tokens[3].terminated
+    assert tokens[3].text == "\"er\nr: $${m}\""
+    assert tokens[7].text == "b\"x\ny\""
+    assert tokens[7].terminated
+    assert tokens[8].text == "let"
+    assert tokens[8].line == 5
+    assert !has_rule(src, "unterminated-string")
+    // Formatting keeps every line the literal touches verbatim
+    // and still formats the code after it.
+    assert format(src) == src
+    assert format("fn f(){\nlet s=\"a\n  b\"\ng(s)\n}\n")
+    == "fn f() {\nlet s=\"a\n  b\"\n    g(s)\n}\n"
+}
+
+test "tokenizer trailing backslash at eof does not overrun" {
+    for src in ["let s = \"abc\\", "let b = b\"abc\\",
+        "let c = '\\", "\"\\", "b\"\\"] {
+        let tokens = tokenize(src)
+        let last = tokens[tokens.len() - 1]
+        assert last.kind == TokenKind.StringLit
+        assert !last.terminated
+        assert last.offset + last.text.len() == src.len()
+        assert format(src) == "${src}\n"
+    }
+}
+
+test "block comment is one token and a lint error" {
+    let src = "let a = 1 /* set { a } = 2;\nstill comment */ let b = 2\n"
+    let tokens = tokenize(src)
+    assert tokens[4].kind == TokenKind.Comment
+    assert tokens[4].text == "/* set { a } = 2;\nstill comment */"
+    assert tokens[4].terminated
+    assert tokens[5].text == "let"
+    assert tokens[5].line == 2
+    assert has_rule(src, "block-comment")
+    assert !has_rule(src, "unneeded-semicolon")
+    assert format(src) == src
+    // Unclosed: runs to EOF, still reported, never reformatted.
+    let open = "let a = 1 /* never closed\nlet b = 2\n"
+    assert has_rule(open, "block-comment")
+    assert format(open) == open
+    // A block-comment span inside interpolation is not code.
+    let interp = "let s = \"$${a /* } */ + b}\"\n"
+    let itoks = tokenize(interp)
+    assert itoks.len() == 4
+    assert itoks[3].terminated
+}
+
+test "raw string without hashes spans lines and formats" {
+    let src = "let s = r\"one\ntwo { }\\\"\nlet t = 1\n"
+    let tokens = tokenize(src)
+    assert tokens[3].kind == TokenKind.StringLit
+    assert tokens[3].text == "r\"one\ntwo { }\\\""
+    assert tokens[3].terminated
     assert tokens[4].text == "let"
+    assert tokens[4].line == 3
+    assert !has_rule(src, "unterminated-string")
+    assert format(src) == src
 }
 
 // ---------- lint rules ----------
@@ -234,10 +302,11 @@ test "blank line runs" {
 }
 
 test "unterminated string is an error" {
-    let diags = lint("pub fn f() -> str {\n    let s = \"open\n    s\n}\n")
-    assert diags.len() == 1
-    assert diags[0].rule == "unterminated-string"
-    assert diags[0].severity == "error"
+    // The unclosed string spans lines to EOF (plain strings may
+    // span lines), so it is one error at its opening quote.
+    let src = "pub fn f() -> str {\n    let s = \"open\n    s\n}\n"
+    assert has_rule(src, "unterminated-string")
+    assert severity_of(src, "unterminated-string") == "error"
 }
 
 test "diagnostics are sorted by position" {
@@ -487,7 +556,8 @@ fn fuzz_mutate(state: u64, source: str) -> (u64, str) {
         let pick = (rng / 36) % inserts.len()
         (rng, "${source[0..at]}${inserts[pick..pick + 1]}${source[at..source.len()]}")
     } else if at + 1 < source.len() {
-        (rng, "${source[0..at]}${source[at + 1..at + 2]}${source[at..at + 1]}${source[at + 2..source.len()]}")
+        let swapped = "${source[at + 1..at + 2]}${source[at..at + 1]}"
+        (rng, "${source[0..at]}${swapped}${source[at + 2..source.len()]}")
     } else {
         (rng, source.clone())
     }
@@ -496,7 +566,8 @@ fn fuzz_mutate(state: u64, source: str) -> (u64, str) {
 fn fuzz_corpus() -> Vec<str> {
     let corpus = messy_samples()
     corpus.push("let s = \"a { b } c\" // trailing } comment\nlet t = s\n")
-    corpus.push("pub fn f(x: u64) -> u64 {\n    if x > 0 {\n        x\n    } else {\n        0\n    }\n}\n")
+    let branchy = "pub fn f(x: u64) -> u64 {\n    if x > 0 {\n        x\n"
+    corpus.push("${branchy}    } else {\n        0\n    }\n}\n")
     corpus.push("let xs = [1, 2, 3]\nlet total = xs[0] + xs[1] * 2\n")
     corpus.push("namespace app\r\n\r\npub fn main() {\r\nlet a = 1\r\n}\r\n")
     corpus.push("let deep = f(g(h(i(j(1)))))\nlet m = { x => x + 1 }\n")
@@ -579,7 +650,8 @@ test "differential format and lint against default config" {
     loop {
         if i >= corpus.len() { break }
         assert format(corpus[i]) == format_with(corpus[i], LintConfig.default())
-        assert rules_of(corpus[i]) == std.text.join(diag_rules(lint_with(corpus[i], LintConfig.default())), ",")
+        let diags = lint_with(corpus[i], LintConfig.default())
+        assert rules_of(corpus[i]) == std.text.join(diag_rules(diags), ",")
         assert naive_stripped(format(corpus[i])) == naive_stripped(corpus[i])
         i = i + 1
     }
@@ -604,4 +676,1020 @@ test "naive oracle catches a dropped token" {
     assert naive_stripped("let total = 1\n") != naive_stripped("let = 1\n")
     assert naive_stripped("let s = \"a b\"\n") == "lets=\"a b\""
     assert naive_stripped("let a = 1 // keep me\n") == "leta=1// keep me"
+}
+
+test "format never rewrites unterminated string content" {
+    // No closing quote at all: the string runs to EOF and the
+    // formatter leaves the source untouched.
+    let src = "let s = \"er\nr: $${m}\nlet t = 1\n"
+    assert format(src) == src
+    assert format(format(src)) == src
+    assert has_rule(src, "unterminated-string")
+}
+
+// ---------- differential hardening (round 2) ----------
+
+fn has_rule_with(source: str, config: LintConfig, rule: str) -> bool {
+    let diags = lint_with(source, config)
+    let i: u64 = 0
+    loop {
+        if i >= diags.len() { break }
+        if diags[i].rule == rule { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn severity_of(source: str, rule: str) -> str {
+    let diags = lint(source)
+    let i: u64 = 0
+    loop {
+        if i >= diags.len() { break }
+        if diags[i].rule == rule { return diags[i].severity.clone() }
+        i = i + 1
+    }
+    "".clone()
+}
+
+test "negative tokenizer char literal masks markers" {
+    let src = "pub fn f() -> u64 {\n    let c: u8 = ';'\n"
+    src.push("    let q: u8 = '\"'\n    let h: u8 = '{'\n    c\n}\n")
+    assert !has_rule(src, "unneeded-semicolon")
+    assert !has_rule(src, "brace-spacing")
+    assert !has_rule(src, "unterminated-string")
+    assert format("let c: u8='{'\n") == "let c: u8 = '{'\n"
+}
+
+test "negative tokenizer raw string without hashes" {
+    let src = "pub fn f() -> str {\n    let s = r\"a\\\"; let BadName = 1;\n"
+    src.push("    s\n}\n")
+    assert has_rule(src, "naming")
+    assert has_rule(src, "unneeded-semicolon")
+    assert !has_rule(src, "unterminated-string")
+    assert format("let s=r\"hi\"\n") == "let s = r\"hi\"\n"
+}
+
+test "negative tokenizer byte literal is one token" {
+    assert joined_tokens("let b = b\"hi\"") == "let|b|=|b\"hi\""
+    assert format("let b=b\"hi\"\n") == "let b = b\"hi\"\n"
+    let src = "pub fn f() -> u64 {\n    let lonely = 1\n"
+    src.push("    let bytes = b\"$$lonely\"\n    bytes.len()\n}\n")
+    assert has_rule(src, "unused-variable")
+}
+
+test "negative tokenizer block string masks and interpolates" {
+    let src = "pub fn f() -> str {\n    let lonely = 1\n"
+    src.push("    let s = \"\"\"\n        hi $$lonely ; { }\n        \"\"\"\n    s\n}\n")
+    assert !has_rule(src, "unneeded-semicolon")
+    assert !has_rule(src, "unterminated-string")
+    assert !has_rule(src, "unused-variable")
+    let once = format(src)
+    assert format(once) == once
+    assert joined_tokens(once) == joined_tokens(src)
+}
+
+test "negative tokenizer raw identifier is one token" {
+    assert joined_tokens("let r#type = 1") == "let|r#type|=|1"
+    assert format("let r#type: u64=1\n") == "let r#type: u64 = 1\n"
+    let src = "pub fn f() -> u64 {\n    let r#BadName = 1\n    1\n}\n"
+    assert has_rule(src, "naming")
+    assert has_rule(src, "unused-variable")
+}
+
+test "negative leading byte order mark does not hide namespace" {
+    let src = "\u{feff}namespace MyApp\n"
+    let tokens = tokenize(src)
+    assert tokens[0].text == "namespace"
+    assert tokens[0].col == 1
+    assert has_rule(src, "naming")
+}
+
+test "negative comment ends at carriage return" {
+    let tokens = tokenize("// note\rlet x = 1\n")
+    assert tokens[1].text == "let"
+    assert tokens[1].line == 2
+    assert has_rule("// note\rlet BadName = 1;\n", "naming")
+    assert format("// note\rlet a = 1\n") == "// note\nlet a = 1\n"
+}
+
+test "negative todo marker evasions are reported" {
+    assert has_rule("// todo fix this\n", "todo-comment")
+    assert has_rule("// Todo fix this\n", "todo-comment")
+    assert has_rule("// TO\u{200b}DO fix this\n", "todo-comment")
+    assert has_rule("// T\u{41e}DO fix this\n", "todo-comment")
+    assert has_rule("// fixme broken\n", "todo-comment")
+}
+
+test "negative escaped dollar does not count as use" {
+    let src = "pub fn f() -> str {\n    let lonely = 1\n"
+    src.push("    \"$$$${lonely} and $$$$lonely\"\n}\n")
+    assert has_rule(src, "unused-variable")
+    let used = "pub fn f() -> str {\n    let lonely = 1\n"
+    used.push("    \"$$$$ then $$lonely\"\n}\n")
+    assert !has_rule(used, "unused-variable")
+}
+
+test "negative nested interpolation counts as use" {
+    let src = "pub fn f() -> str {\n    let lonely = 1\n"
+    src.push("    \"")
+    src.push("$")
+    src.push("{ \"$$lonely\" }\"\n}\n")
+    assert !has_rule(src, "unused-variable")
+    assert !has_rule(src, "unterminated-string")
+}
+
+test "negative pattern bindings are named and tracked" {
+    let tuple = "pub fn f() -> u64 {\n    let (good, myValue) = pair\n"
+    tuple.push("    good\n}\n")
+    assert has_rule(tuple, "naming")
+    assert has_rule(tuple, "unused-variable")
+    let variant = "pub fn f() -> u64 {\n    let .Some(myValue) = opt"
+    variant.push(" else { return 0 }\n    1\n}\n")
+    assert has_rule(variant, "naming")
+    assert has_rule(variant, "unused-variable")
+    let renamed = "pub fn f() -> u64 {\n    let Point { x: myValue } = p\n"
+    renamed.push("    1\n}\n")
+    assert has_rule(renamed, "naming")
+    assert has_rule(renamed, "unused-variable")
+    let loop_src = "pub fn f() -> u64 {\n    for myValue in xs {\n"
+    loop_src.push("        g()\n    }\n    1\n}\n")
+    assert has_rule(loop_src, "naming")
+    assert has_rule(loop_src, "unused-variable")
+}
+
+test "negative nameable keyword binding is tracked" {
+    let src = "pub fn f() -> u64 {\n    let from = 1\n    1\n}\n"
+    assert has_rule(src, "unused-variable")
+    let used = "pub fn f() -> u64 {\n    let from = 1\n    from\n}\n"
+    assert !has_rule(used, "unused-variable")
+}
+
+test "negative parameter naming in fn and closure" {
+    assert has_rule("pub fn f(myValue: u64) -> u64 { myValue }\n",
+        "naming")
+    let src = "pub fn f() -> u64 {\n    let g = { myValue => myValue }\n"
+    src.push("    g(1)\n}\n")
+    assert has_rule(src, "naming")
+    let ok = "pub fn f(my_value: u64) -> u64 { my_value }\n"
+    assert !has_rule(ok, "naming")
+}
+
+test "negative non ascii identifier is an error" {
+    let src = "pub fn f() -> u64 {\n    let v\u{430}lue = 1\n    1\n}\n"
+    assert has_rule(src, "non-ascii-identifier")
+    assert severity_of(src, "non-ascii-identifier") == "error"
+    assert has_rule("l\u{435}t BadName = 1\n", "non-ascii-identifier")
+}
+
+test "negative bidirectional control is an error" {
+    let src = "// safe \u{202e} hidden\npub fn f() -> u64 { 1 }\n"
+    assert has_rule(src, "unicode-control")
+    assert severity_of(src, "unicode-control") == "error"
+    let in_string = "let s = \"a\u{2066}b\"\nlet t = s\n"
+    assert has_rule(in_string, "unicode-control")
+}
+
+test "negative line ending reported on later lines" {
+    let src = "namespace app\npub fn f() -> u64 { 1 }\r\n"
+    assert has_rule(src, "line-ending")
+    let cr_only = "namespace app\rpub fn f() -> u64 { 1 }\r"
+    assert has_rule(cr_only, "line-ending")
+    assert !has_rule(cr_only, "final-newline")
+}
+
+test "negative diagnostic output sanitizes the path" {
+    let diags = lint("let lonely = 1\n")
+    let path = "evil\nname\u{1b}[2J\u{202e}.blood"
+    let line = format_diagnostic(path, diags[0])
+    assert !line.contains("\n")
+    assert !line.contains("\u{1b}")
+    assert !line.contains("\u{202e}")
+    assert line.starts_with("evil?name?[2J?.blood:1:5: ")
+}
+
+test "negative format never merges neighbouring operators" {
+    let samples = [
+        "let a = & &x\n",
+        "let a = * *p\n",
+        "let a = b? ?\n",
+        "let a = b : : c\n",
+        "let a = - -b\n",
+        "let a = + +b\n",
+        "let a = b ! = c\n",
+    ]
+    let i: u64 = 0
+    loop {
+        if i >= samples.len() { break }
+        let once = format(samples[i])
+        assert format(once) == once
+        assert joined_tokens(once) == joined_tokens(samples[i])
+        i = i + 1
+    }
+    assert format("let a = & &x\n") == "let a = & &x\n"
+}
+
+test "negative format number dot number does not merge" {
+    let once = format("let a = 1 .5\n")
+    assert once == "let a = 1 .5\n"
+    assert joined_tokens(once) == joined_tokens("let a = 1 .5\n")
+    assert format(once) == once
+}
+
+test "negative format preserves carriage return in a string" {
+    let src = "let s = \"a\rb\"\nlet t = s\n"
+    assert format(src) == src
+    let raw = "let s = r#\"a\r\nb\"#\nlet t = s\n"
+    assert format(raw) == raw
+}
+
+test "negative format indent width is capped" {
+    let config = LintConfig.default()
+    config.indent_width = 1000000
+    let want = "fn f() {\n                g()\n}\n"
+    assert format_with("fn f(){\ng()\n}\n", config) == want
+}
+
+test "negative format deep nesting indent is capped" {
+    let src = "fn f() {\n".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        src.push("if x {\n")
+        i = i + 1
+    }
+    src.push("g()\n")
+    i = 0
+    loop {
+        if i >= 200 { break }
+        src.push("}\n")
+        i = i + 1
+    }
+    src.push("}\n")
+    let once = format(src)
+    assert format(once) == once
+    let lines = once.split("\n")
+    let widest: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= lines.len() { break }
+        if lines[j].len() > widest { widest = lines[j].len() }
+        j = j + 1
+    }
+    assert widest <= 264
+}
+
+test "negative deeply nested interpolation tokenizes" {
+    let inner = "\"x\"".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        let next = "".clone()
+        next.push("\"")
+        next.push("$")
+        next.push("{")
+        next.push(inner)
+        next.push("}\"")
+        inner = next
+        i = i + 1
+    }
+    let src = "let s = ".clone()
+    src.push(inner)
+    src.push("\nlet t = s\n")
+    let tokens = tokenize(src)
+    assert tokens.len() == 8
+    assert tokens[3].terminated
+    assert !has_rule(src, "unterminated-string")
+}
+
+test "negative many diagnostics sort in order" {
+    let src = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        src.push(";\n")
+        i = i + 1
+    }
+    let diags = lint(src)
+    assert diags.len() == 2000
+    assert diags[0].line == 1
+    assert diags[1999].line == 2000
+}
+
+test "negative line length limit is capped" {
+    let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let src = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 2100 { break }
+        src.push(chunk)
+        i = i + 1
+    }
+    src.push("\n")
+    let config = LintConfig.default()
+    config.max_line_length = std.u64.MAX
+    assert has_rule_with(src, config, "line-too-long")
+}
+
+// ---------- differential hardening (round 3) ----------
+
+fn count_rule(source: str, rule: str) -> u64 {
+    let diags = lint(source)
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= diags.len() { break }
+        if diags[i].rule == rule { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+test "negative match arm bindings are named and tracked" {
+    let src = "pub fn f(opt: Option<u64>) -> u64 {\n"
+    src.push("    match opt {\n        .Some(myValue) => 1,\n")
+    src.push("        .None => 0,\n    }\n}\n")
+    assert has_rule(src, "naming")
+    assert has_rule(src, "unused-variable")
+    let used = "pub fn f(opt: Option<u64>) -> u64 {\n"
+    used.push("    match opt {\n        .Some(value) => value,\n")
+    used.push("        .None => 0,\n    }\n}\n")
+    assert lint(used).is_empty()
+    let guarded = "pub fn f(opt: Option<u64>) -> u64 {\n"
+    guarded.push("    match opt {\n")
+    guarded.push("        .Some(value) if value > 0 => 1,\n")
+    guarded.push("        .Some(other) => other,\n")
+    guarded.push("        .None => 0,\n    }\n}\n")
+    assert !has_rule(guarded, "unused-variable")
+    let struct_pat = "pub fn f(p: Point) -> u64 {\n"
+    struct_pat.push("    match p {\n")
+    struct_pat.push("        Point { x: myValue, y } => myValue,\n")
+    struct_pat.push("    }\n}\n")
+    assert has_rule(struct_pat, "naming")
+    assert count_rule(struct_pat, "unused-variable") == 1
+}
+
+test "negative match scrutinee shapes do not hide arms" {
+    let struct_scrutinee = "pub fn f() -> u64 {\n"
+    struct_scrutinee.push("    match Point { x: 1 } {\n")
+    struct_scrutinee.push("        Point { x: myValue } => 1,\n")
+    struct_scrutinee.push("    }\n}\n")
+    assert has_rule(struct_scrutinee, "naming")
+    assert has_rule(struct_scrutinee, "unused-variable")
+    let if_scrutinee = "pub fn f(flag: bool, opt: Option<u64>) -> u64 {\n"
+    if_scrutinee.push("    match if flag { opt } else { .None } {\n")
+    if_scrutinee.push("        .Some(myValue) => myValue,\n")
+    if_scrutinee.push("        .None => 0,\n    }\n}\n")
+    assert has_rule(if_scrutinee, "naming")
+    assert !has_rule(if_scrutinee, "unused-variable")
+    let nested = "pub fn f(opt: Option<Option<u64>>) -> u64 {\n"
+    nested.push("    match match opt {\n")
+    nested.push("        .Some(inner) => inner,\n")
+    nested.push("        .None => .None,\n    } {\n")
+    nested.push("        .Some(myValue) => 1,\n")
+    nested.push("        .None => 0,\n    }\n}\n")
+    assert has_rule(nested, "naming")
+    assert count_rule(nested, "unused-variable") == 1
+}
+
+test "negative or pattern binding is one binding" {
+    let src = "pub enum E { A(u64), B(u64), C }\n"
+    src.push("pub fn f(e: E) -> u64 {\n    match e {\n")
+    src.push("        .A(value) | .B(value) => 0,\n")
+    src.push("        .C => 0,\n    }\n}\n")
+    assert count_rule(src, "unused-variable") == 1
+    let used = "pub enum E { A(u64), B(u64), C }\n"
+    used.push("pub fn f(e: E) -> u64 {\n    match e {\n")
+    used.push("        .A(value) | .B(value) => value,\n")
+    used.push("        .C => 0,\n    }\n}\n")
+    assert !has_rule(used, "unused-variable")
+}
+
+test "negative if is and while is bindings are tracked" {
+    let if_src = "pub fn f(opt: Option<u64>) -> u64 {\n"
+    if_src.push("    if opt is .Some(myValue) {\n        1\n")
+    if_src.push("    } else {\n        0\n    }\n}\n")
+    assert has_rule(if_src, "naming")
+    assert has_rule(if_src, "unused-variable")
+    let cond_use = "pub fn f(opt: Option<u64>) -> u64 {\n"
+    cond_use.push("    if opt is .Some(value) && value > 0 {\n")
+    cond_use.push("        1\n    } else {\n        0\n    }\n}\n")
+    assert !has_rule(cond_use, "unused-variable")
+    let else_use = "pub fn f(opt: Option<u64>) -> u64 {\n"
+    else_use.push("    if opt is .Some(value) {\n        1\n")
+    else_use.push("    } else {\n        value\n    }\n}\n")
+    assert has_rule(else_use, "unused-variable")
+    let while_src = "pub fn f(opt: Option<u64>) -> u64 {\n"
+    while_src.push("    while opt is .Some(myValue) {\n")
+    while_src.push("        return 1\n    }\n    0\n}\n")
+    assert has_rule(while_src, "naming")
+    assert has_rule(while_src, "unused-variable")
+    let struct_pat = "pub fn f(p: Point) -> u64 {\n"
+    struct_pat.push("    if p is Point { x: myValue, y: 0 } {\n")
+    struct_pat.push("        myValue\n    } else {\n        0\n    }\n}\n")
+    assert has_rule(struct_pat, "naming")
+    assert !has_rule(struct_pat, "unused-variable")
+}
+
+test "negative catch arm bindings are tracked" {
+    let src = "pub fn f() -> u64 {\n    try {\n        risky()?\n"
+    src.push("    } catch {\n")
+    src.push("        MyErr.Bad { code: myValue } => 1,\n")
+    src.push("        _ => 0,\n    }\n}\n")
+    assert has_rule(src, "naming")
+    assert has_rule(src, "unused-variable")
+    let path_pat = "pub fn f() -> u64 {\n    try {\n        risky()?\n"
+    path_pat.push("    } catch {\n")
+    path_pat.push("        std.sys.IoError { .. } => 1,\n")
+    path_pat.push("        _ => 0,\n    }\n}\n")
+    assert !has_rule(path_pat, "unused-variable")
+    assert !has_rule(path_pat, "naming")
+}
+
+test "negative struct field and enum variant naming" {
+    let src = "pub struct Point {\n    pub myValue: u64\n"
+    src.push("    pub other_field: u64\n}\n")
+    src.push("pub enum Shape {\n    my_variant\n")
+    src.push("    OtherVariant { innerValue: u64 }\n")
+    src.push("    Pair(u64, u64)\n}\n")
+    assert count_rule(src, "naming") == 3
+    let clean = "pub struct Point { pub x: u64, pub y: u64 }\n"
+    clean.push("pub enum Shape { Round, Square { side: u64 } }\n")
+    assert !has_rule(clean, "naming")
+    let attributed = "pub enum E {\n    @derive(Show)\n"
+    attributed.push("    my_variant,\n    Other,\n}\n")
+    assert has_rule(attributed, "naming")
+    let keyword_field = "pub struct Row { pub type: str, pub from: u64 }\n"
+    assert !has_rule(keyword_field, "naming")
+    let default_label = "pub struct Config {\n"
+    default_label.push("    pub size: u64 = compute(offset: 5)\n")
+    default_label.push("    pub myName: str = \"x\"\n}\n")
+    assert count_rule(default_label, "naming") == 1
+}
+
+test "negative generic parameter and service naming" {
+    assert has_rule("pub struct Wrap<myType = u64> { pub value: myType }\n",
+        "naming")
+    assert has_rule("pub fn f<otherType>(x: otherType) -> u64 { 1 }\n",
+        "naming")
+    assert !has_rule("pub struct Wrap<T> { pub value: T }\n", "naming")
+    assert has_rule("pub service my_logger {\n    fn log(msg: str)\n}\n",
+        "naming")
+    assert !has_rule("pub service Logger {\n    fn log(msg: str)\n}\n",
+        "naming")
+}
+
+test "negative duplicate and shadowed bindings judged by scope" {
+    let both = "pub fn f() -> u64 {\n    let lonely = 1\n    1\n}\n"
+    both.push("pub fn g() -> u64 {\n    let lonely = 2\n    2\n}\n")
+    assert count_rule(both, "unused-variable") == 2
+    let one_used = "pub fn f() -> u64 {\n    let lonely = 1\n    1\n}\n"
+    one_used.push("pub fn g() -> u64 {\n    let lonely = 2\n")
+    one_used.push("    lonely\n}\n")
+    assert count_rule(one_used, "unused-variable") == 1
+    let shadowed = "pub fn f() -> u64 {\n    let value = 1\n"
+    shadowed.push("    let value = 2\n    value\n}\n")
+    assert count_rule(shadowed, "unused-variable") == 1
+    let used_first = "pub fn f() -> u64 {\n    let value = 1\n"
+    used_first.push("    g(value)\n    let value = 2\n    1\n}\n")
+    assert count_rule(used_first, "unused-variable") == 1
+    let nested = "pub fn f() -> u64 {\n    let value = 1\n"
+    nested.push("    if flag {\n        let value = 2\n")
+    nested.push("        g(value)\n    }\n    value\n}\n")
+    assert !has_rule(nested, "unused-variable")
+}
+
+test "negative member field and label names do not mask unused" {
+    let src = "pub struct Point {\n    pub lonely: u64\n}\n"
+    src.push("pub fn f(p: Point) -> u64 {\n    let lonely = 1\n")
+    src.push("    g(lonely: 5)\n    p.lonely\n}\n")
+    assert count_rule(src, "unused-variable") == 1
+    let literal = "pub fn f() -> Point {\n    let lonely = 1\n"
+    literal.push("    Point { lonely: 2 }\n}\n")
+    assert has_rule(literal, "unused-variable")
+    let shorthand = "pub fn f() -> Point {\n    let lonely = 1\n"
+    shorthand.push("    Point { lonely }\n}\n")
+    assert !has_rule(shorthand, "unused-variable")
+    let interp_member = "pub fn f(p: Point) -> str {\n"
+    interp_member.push("    let lonely = 1\n    \"$${p.lonely}\"\n}\n")
+    assert has_rule(interp_member, "unused-variable")
+    let interp_label = "pub fn f() -> str {\n    let lonely = 1\n"
+    interp_label.push("    \"$${g(lonely: 5)}\"\n}\n")
+    assert has_rule(interp_label, "unused-variable")
+}
+
+test "negative parameter shadows do not mask unused" {
+    let param = "pub fn f(lonely: u64) -> u64 {\n    lonely\n}\n"
+    param.push("pub fn g() -> u64 {\n    let lonely = 1\n    1\n}\n")
+    assert count_rule(param, "unused-variable") == 1
+    let closure = "pub fn f() -> u64 {\n    let lonely = 1\n"
+    closure.push("    let g = { lonely => lonely }\n    g(2)\n}\n")
+    assert count_rule(closure, "unused-variable") == 1
+    let capture = "pub fn f() -> u64 {\n    let value = 1\n"
+    capture.push("    let g = { x => x + value }\n    g(2)\n}\n")
+    assert !has_rule(capture, "unused-variable")
+    let anon = "pub fn f() -> u64 {\n    let lonely = 1\n"
+    anon.push("    let p = .{ lonely: lonely }\n    p.lonely\n}\n")
+    assert !has_rule(anon, "unused-variable")
+    assert !has_rule(anon, "brace-spacing")
+}
+
+test "negative suppression comments do not suppress" {
+    let src = "// lint: ignore unused-variable\n"
+    src.push("// bloodstack-lint: off\n// allow(unused_variable)\n")
+    src.push("pub fn f() -> u64 {\n    let lonely = 1\n    1\n}\n")
+    assert has_rule(src, "unused-variable")
+}
+
+test "negative long identifier diagnostic is truncated" {
+    let name = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 5000 { break }
+        name.push("a")
+        i = i + 1
+    }
+    let src = "let ${name} = 1\n"
+    let diags = lint(src)
+    let found = false
+    let d: u64 = 0
+    loop {
+        if d >= diags.len() { break }
+        if diags[d].rule == "unused-variable" {
+            found = true
+            assert diags[d].message.len() < 200
+            assert diags[d].message.contains("...")
+        }
+        d = d + 1
+    }
+    assert found
+}
+
+test "negative deeply nested brackets lint and format" {
+    let src = "pub fn f() -> u64 {\n    let x = ".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 5000 { break }
+        src.push("[")
+        i = i + 1
+    }
+    src.push("1")
+    i = 0
+    loop {
+        if i >= 5000 { break }
+        src.push("]")
+        i = i + 1
+    }
+    src.push("\n    x\n}\n")
+    assert !has_rule(src, "unused-variable")
+    let once = format(src)
+    assert format(once) == once
+    assert joined_tokens(once) == joined_tokens(src)
+}
+
+test "fuzz token soup format idempotent and token preserving" {
+    // Token soup from a new seed: random fragments joined by spaces
+    // or newlines, including literals, comments, and operators that
+    // could merge. Formatting must reach a fixed point and preserve
+    // the exact token stream.
+    let fragments = [
+        "let", "x", "myValue", "=", "1", "+", "-", "*", "&", "|",
+        "{", "}", "(", ")", "[", "]", "<", ">", "<<", ">>", ",",
+        ";", ":", ".", "..", "..=", "=>", "->", "==", "!=", "&&",
+        "||", "?", "??", "?.", "!", "~", "@", "#", "match", "if",
+        "is", "else", "fn", "struct", "enum", ".Some", "\"str { }\"",
+        "'{'", "r#\"raw\"#", "// comment }", "$", "$$", "\"$${x}\"",
+        "0xFF", "1.5", "1..10", "pub", "const", "for", "in", "mut",
+        "move", "r#type", "b\"bytes\"", "namespace", "app", "\t",
+    ]
+    let state: u64 = 20270101
+    let cases: u64 = 0
+    loop {
+        if cases >= 1000 { break }
+        state = fuzz_next(state)
+        let count = 1 + state % 60
+        let src = "".clone()
+        let n: u64 = 0
+        loop {
+            if n >= count { break }
+            state = fuzz_next(state)
+            if n > 0 {
+                src.push(if state % 5 == 0 { "\n" } else { " " })
+            }
+            src.push(fragments[state % fragments.len()])
+            n = n + 1
+        }
+        src.push("\n")
+        let once = format(src)
+        assert format(once) == once
+        assert joined_tokens(once) == joined_tokens(src)
+        cases = cases + 1
+    }
+    assert cases == 1000
+}
+
+// ---------- differential hardening (round 4) ----------
+
+test "negative capped lint refuses oversized input" {
+    let src = "pub fn f() -> u64 { 1 }\n"
+    let at_cap = lint_capped(src, LintConfig.default(), src.len())
+    assert match at_cap { .Ok(diags) => diags.is_empty(), .Err(_) => false }
+    let over = lint_capped(src, LintConfig.default(), src.len() - 1)
+    assert match over { .Ok(_) => false, .Err(_) => true }
+    // Zero admits only empty input; it is never "unlimited".
+    assert match lint_capped("", LintConfig.default(), 0) {
+        .Ok(diags) => diags.is_empty(),
+        .Err(_) => false,
+    }
+    assert match lint_capped(src, LintConfig.default(), 0) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    // A cap above the hard ceiling is clamped down, not honoured.
+    assert effective_input_cap(std.u64.MAX) == MAX_INPUT_BYTES
+    assert effective_input_cap(7) == 7
+    assert input_within_cap(src, std.u64.MAX)
+    assert !input_within_cap(src, 3)
+}
+
+test "negative capped entry points never truncate" {
+    let src = "let secret_marker = 1\n"
+    let formatted = format_capped(src, LintConfig.default(), 4)
+    assert match formatted { .Ok(_) => false, .Err(_) => true }
+    let tokens = tokenize_capped(src, 4)
+    assert match tokens { .Ok(_) => false, .Err(_) => true }
+    let texts = token_texts_capped(src, 4)
+    assert match texts { .Ok(_) => false, .Err(_) => true }
+    assert match is_clean_capped(src, 4) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert match is_formatted_capped(src, 4) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    // The refusal names sizes only, never input content.
+    let refused = lint_capped(src, LintConfig.default(), 4)
+    assert match refused {
+        .Ok(_) => false,
+        .Err(msg) => !msg.contains("secret_marker"),
+    }
+    // At the cap the capped forms agree with the plain forms.
+    let ok_format = format_capped(src, LintConfig.default(), src.len())
+    assert match ok_format {
+        .Ok(text) => text == format(src),
+        .Err(_) => false,
+    }
+    let ok_tokens = tokenize_capped(src, src.len())
+    assert match ok_tokens {
+        .Ok(found) => found.len() == tokenize(src).len(),
+        .Err(_) => false,
+    }
+}
+
+test "negative homoglyph marker spellings are reported" {
+    // Fullwidth, mathematical bold, circled, regional indicators.
+    assert has_rule("// \u{ff34}\u{ff2f}\u{ff24}\u{ff2f} x\n",
+        "todo-comment")
+    assert has_rule("// \u{1d413}\u{1d40e}\u{1d403}\u{1d40e} x\n",
+        "todo-comment")
+    assert has_rule("// \u{24c9}\u{24c4}\u{24b9}\u{24c4} x\n",
+        "todo-comment")
+    assert has_rule("// \u{1f1f9}\u{1f1f4}\u{1f1e9}\u{1f1f4} x\n",
+        "todo-comment")
+    // Accented, small-caps, Cherokee and Armenian lookalikes.
+    assert has_rule("// T\u{d6}D\u{d6} x\n", "todo-comment")
+    assert has_rule("// \u{1d1b}\u{1d0f}\u{1d05}\u{1d0f} x\n",
+        "todo-comment")
+    assert has_rule("// F\u{13a2}XME x\n", "todo-comment")
+    assert has_rule("// T\u{585}D\u{585} x\n", "todo-comment")
+    assert has_rule("// F\u{457}XME x\n", "todo-comment")
+    assert has_rule("// HA\u{3f2}K x\n", "todo-comment")
+    // Digit spellings and invisible splits.
+    assert has_rule("// T0D0 x\n", "todo-comment")
+    assert has_rule("// H4CK x\n", "todo-comment")
+    assert has_rule("// F1XME x\n", "todo-comment")
+    assert has_rule("// T\u{301}ODO x\n", "todo-comment")
+    assert has_rule("// TO\u{2060}DO x\n", "todo-comment")
+    assert has_rule("// TO\u{e0044}O x\n", "todo-comment")
+    assert has_rule("// \u{2715}\u{2715}\u{2715} x\n", "todo-comment")
+}
+
+test "negative homoglyph folding keeps normal comments clean" {
+    let src = "// caf\u{e9} r\u{e9}sum\u{e9} \u{4f60}\u{597d}\n"
+    src.push("pub fn f() -> u64 { 1 }\n")
+    assert !has_rule(src, "todo-comment")
+    // A marker spelling inside a string is content, not a comment.
+    let in_string = "pub fn f() -> str { \"\u{ff34}\u{ff2f}\u{ff24}\u{ff2f}\" }\n"
+    assert !has_rule(in_string, "todo-comment")
+    assert lint(in_string).is_empty()
+}
+
+test "display width counts columns not codepoints" {
+    assert display_width("abc") == 3
+    assert display_width("\u{4f60}\u{597d}") == 4
+    assert display_width("e\u{301}") == 1
+    assert display_width("a\u{200d}b") == 2
+    assert display_width("\u{ff21}\u{ff22}") == 4
+    assert display_width("\t") == 8
+    assert display_width("ab\tc") == 9
+    assert display_width_with_tab("\t", 4) == 4
+    assert display_width_with_tab("\t", 0) == 1
+    assert display_width_with_tab("\t", 1000000) == 16
+}
+
+test "negative display width line length mode" {
+    let config = LintConfig.default()
+    config.max_line_length = 10
+    // Seven codepoints, eleven display columns.
+    let wide = "// \u{4f60}\u{597d}\u{4e16}\u{754c}\n"
+    let by_codepoint = lint_with_mode(wide, config,
+        LineLengthMode.Codepoints)
+    assert by_codepoint.is_empty()
+    let by_display = lint_with_mode(wide, config,
+        LineLengthMode.DisplayWidth)
+    assert by_display.len() == 1
+    assert by_display[0].rule == "line-too-long"
+    assert by_display[0].message.contains("display columns")
+    // Combining marks reverse the verdict: many codepoints, few
+    // columns, so only the codepoint mode reports the line.
+    let combining = "// e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}\n"
+    config.max_line_length = 8
+    assert lint_with_mode(combining, config,
+        LineLengthMode.DisplayWidth).is_empty()
+    assert lint_with_mode(combining, config,
+        LineLengthMode.Codepoints).len() == 1
+    // Capped and display-width compose.
+    let capped = lint_capped_with_mode(wide, config,
+        LineLengthMode.DisplayWidth, 4)
+    assert match capped { .Ok(_) => false, .Err(_) => true }
+}
+
+test "negative layer naming and state parameters" {
+    let lower = "pub service Clock {\n    fn now() -> u64\n}\n"
+    lower.push("pub layer systemClock: Clock {\n")
+    lower.push("    fn now() -> u64 { 1 }\n}\n")
+    assert has_rule(lower, "naming")
+    let param = "pub service Clock {\n    fn now() -> u64\n}\n"
+    param.push("pub layer FixedClock(move seedValue: u64): Clock {\n")
+    param.push("    fn now() -> u64 { seedValue }\n}\n")
+    assert has_rule(param, "naming")
+    let wrap = "pub service Clock {\n    fn now() -> u64\n}\n"
+    wrap.push("pub layer Clock.wrap: Clock needs { Clock } {\n")
+    wrap.push("    fn now() -> u64 { 1 }\n}\n")
+    assert has_rule(wrap, "naming")
+    let clean = "pub service Clock {\n    fn now() -> u64\n}\n"
+    clean.push("pub layer FixedClock(seed_value: view u64): Clock {\n")
+    clean.push("    fn now() -> u64 { seed_value }\n}\n")
+    clean.push("pub layer BothClocks = { FixedClock }\n")
+    assert lint(clean).is_empty()
+    // `layer` as an ordinary binding name is not a declaration.
+    let as_name = "pub fn f() -> u64 {\n    let layer = 1\n"
+    as_name.push("    layer\n}\n")
+    assert lint(as_name).is_empty()
+}
+
+test "negative layer parameter shadows outer binding" {
+    let src = "pub service Clock {\n    fn now() -> u64\n}\n"
+    src.push("pub fn f() -> u64 {\n    let seed_value = 1\n    1\n}\n")
+    src.push("pub layer FixedClock(seed_value: u64): Clock {\n")
+    src.push("    fn now() -> u64 { seed_value }\n}\n")
+    assert count_rule(src, "unused-variable") == 1
+}
+
+test "negative view types are clean and formatted" {
+    let src = "pub fn f(myValue: view str) -> view str { myValue }\n"
+    assert has_rule(src, "naming")
+    let clean = "pub fn f(value: view str) -> view str { value }\n"
+    clean.push("pub fn g() -> Vec<view str> { [\"a\"] }\n")
+    clean.push("pub struct Holder { pub text: view str }\n")
+    assert lint(clean).is_empty()
+    let messy = "pub fn f(value:view str)->view str{value}\n"
+    let once = format(messy)
+    assert once == "pub fn f(value: view str) -> view str { value }\n"
+    assert format(once) == once
+    assert joined_tokens(once) == joined_tokens(messy)
+}
+
+test "negative invisible unicode spellings are reported" {
+    assert has_rule("// a\u{ad}b\n", "unicode-control")
+    assert has_rule("// a\u{34f}b\n", "unicode-control")
+    assert has_rule("// a\u{61c}b\n", "unicode-control")
+    assert has_rule("// a\u{e0041}b\n", "unicode-control")
+    assert has_rule("// a\u{2060}b\n", "unicode-control")
+}
+
+// ---------- differential hardening (round 5) ----------
+
+test "negative separator marker spellings are reported" {
+    assert has_rule("// T.O.D.O x\n", "todo-comment")
+    assert has_rule("// T-O-D-O x\n", "todo-comment")
+    assert has_rule("// T_O_D_O x\n", "todo-comment")
+    assert has_rule("// T/O/D/O x\n", "todo-comment")
+    assert has_rule("// T.O-D_O x\n", "todo-comment")
+    assert has_rule("// TO.DO x\n", "todo-comment")
+    assert has_rule("// T.ODO x\n", "todo-comment")
+    assert has_rule("// T . O . D . O x\n", "todo-comment")
+    assert has_rule("// T - O - D - O x\n", "todo-comment")
+    assert has_rule("// F.I.X.M.E x\n", "todo-comment")
+    assert has_rule("// H.A.C.K x\n", "todo-comment")
+    assert has_rule("// version x.x.x\n", "todo-comment")
+    // Unicode separators: middle dot and fullwidth full stop.
+    assert has_rule("// T\u{b7}O\u{b7}D\u{b7}O x\n", "todo-comment")
+    assert has_rule("// T\u{ff0e}O\u{ff0e}D\u{ff0e}O x\n",
+        "todo-comment")
+    // Separator and homoglyph spellings compose.
+    assert has_rule("// \u{ff34}.\u{ff2f}.\u{ff24}.\u{ff2f} x\n",
+        "todo-comment")
+}
+
+test "negative separator matching keeps prose clean" {
+    assert !has_rule("// what to do next\n", "todo-comment")
+    assert !has_rule("// T O D O x\n", "todo-comment")
+    assert !has_rule("// what to. Do next\n", "todo-comment")
+    assert !has_rule("// TO. DO x\n", "todo-comment")
+    assert !has_rule("// photo.dog here\n", "todo-comment")
+    assert !has_rule("// aT.O.D.O x\n", "todo-comment")
+    assert !has_rule("// T.O.D.OS x\n", "todo-comment")
+    let src = "// caf\u{e9} r\u{e9}sum\u{e9} \u{4f60}\u{597d}\n"
+    src.push("pub fn f() -> u64 { 1 }\n")
+    assert lint(src).is_empty()
+}
+
+test "negative confusable marker spellings round five" {
+    // Coptic lookalikes.
+    assert has_rule("// \u{2ca6}\u{2c9e}\u{2c86}\u{2c9e} x\n",
+        "todo-comment")
+    assert has_rule("// \u{2caa}\u{2c92}\u{2cac}\u{2c98}\u{2c88} x\n",
+        "todo-comment")
+    // Greek tau and delta, Cyrillic small ka.
+    assert has_rule("// \u{3c4}\u{3bf}\u{394}\u{3bf} x\n",
+        "todo-comment")
+    assert has_rule("// \u{4bb}\u{430}\u{441}\u{43a} x\n",
+        "todo-comment")
+    // Letterlike script forms and the Kelvin sign.
+    assert has_rule("// \u{2131}\u{2139}\u{2715}\u{2133}\u{212f} x\n",
+        "todo-comment")
+    assert has_rule("// \u{210b}\u{1d00}\u{2102}\u{212a} x\n",
+        "todo-comment")
+    // Modifier and subscript letters.
+    assert has_rule("// \u{1d40}\u{1d3c}\u{1d30}\u{1d3c} x\n",
+        "todo-comment")
+    assert has_rule("// \u{209c}\u{2092}\u{1d48}\u{2092} x\n",
+        "todo-comment")
+    // Negative squared letters and a Cherokee D lookalike.
+    assert has_rule("// \u{1f183}\u{1f17e}\u{1f173}\u{1f17e} x\n",
+        "todo-comment")
+    assert has_rule("// \u{13d6}\u{13a3}\u{13a0}\u{13a3} x\n",
+        "todo-comment")
+}
+
+test "negative grapheme clusters count as one glyph" {
+    // Family and profession ZWJ sequences, skin tone included.
+    assert display_width(
+        "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}") == 2
+    assert display_width("\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}") == 2
+    assert display_width("\u{2764}\u{fe0f}\u{200d}\u{1f525}") == 2
+    assert display_width("\u{1f469}\u{1f3fd}") == 2
+    // Flag pair, lone regional indicator, and three in a row.
+    assert display_width("\u{1f1ee}\u{1f1e9}") == 2
+    assert display_width("\u{1f1ee}") == 2
+    assert display_width("\u{1f1ee}\u{1f1e9}\u{1f1fa}") == 4
+    // Keycap and emoji presentation selector.
+    assert display_width("1\u{fe0f}\u{20e3}") == 2
+    assert display_width("\u{a9}\u{fe0f}") == 2
+    assert display_width("\u{a9}") == 1
+    // A ZWJ between narrow letters joins nothing.
+    assert display_width("a\u{200d}b") == 2
+    assert display_width("\u{1f468}\u{200d}b") == 3
+    // The display-width line rule sees the cluster width.
+    let config = LintConfig.default()
+    config.max_line_length = 5
+    let family = "// \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\n"
+    assert lint_with_mode(family, config,
+        LineLengthMode.DisplayWidth).is_empty()
+}
+
+test "negative grapheme joiners are not invisible unicode" {
+    let family = "// \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\n"
+    assert lint(family).is_empty()
+    let tech = "// \u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}\n"
+    assert lint(tech).is_empty()
+    // ZWNJ inside an Arabic-script word and ZWJ after a virama
+    // are orthography.
+    assert lint("// \u{645}\u{6cc}\u{200c}\u{62e}\u{648}\n").is_empty()
+    assert lint("// \u{915}\u{94d}\u{200d}\u{937}\n").is_empty()
+    // A joiner between ASCII letters, or from an emoji to ASCII,
+    // is still an invisible split.
+    assert has_rule("// a\u{200d}b\n", "unicode-control")
+    assert has_rule("// a\u{200c}b\n", "unicode-control")
+    assert has_rule("// \u{1f468}\u{200d}b\n", "unicode-control")
+    assert has_rule("// TO\u{200d}DO x\n", "todo-comment")
+    assert has_rule("// TO\u{200d}DO x\n", "unicode-control")
+}
+
+test "negative unused layer state is reported" {
+    let unused = "pub service Clock {\n    fn now() -> u64\n}\n"
+    unused.push("pub layer FixedClock(seed_value: u64): Clock {\n")
+    unused.push("    fn now() -> u64 { 1 }\n}\n")
+    assert count_rule(unused, "unused-variable") == 1
+    let diags = lint(unused)
+    assert diags[0].message.contains("layer state parameter")
+    // A used state parameter, an underscore state parameter, and
+    // an unused function parameter are all clean.
+    let used = "pub service Clock {\n    fn now() -> u64\n}\n"
+    used.push("pub layer FixedClock(seed_value: u64): Clock {\n")
+    used.push("    fn now() -> u64 { seed_value }\n}\n")
+    assert lint(used).is_empty()
+    let exempt = "pub service Clock {\n    fn now() -> u64\n}\n"
+    exempt.push("pub layer FixedClock(_seed_value: u64): Clock {\n")
+    exempt.push("    fn now() -> u64 { 1 }\n}\n")
+    assert lint(exempt).is_empty()
+    assert !has_rule("pub fn f(seed_value: u64) -> u64 { 1 }\n",
+        "unused-variable")
+    // A shadowing local does not count as a use of the state, and
+    // neither does a member name.
+    let shadowed = "pub service Clock {\n    fn now() -> u64\n}\n"
+    shadowed.push("pub layer FixedClock(seed_value: u64): Clock {\n")
+    shadowed.push("    fn now() -> u64 {\n")
+    shadowed.push("        let seed_value = 2\n        seed_value\n")
+    shadowed.push("    }\n}\n")
+    assert count_rule(shadowed, "unused-variable") == 1
+    // One used and one unused state parameter in a wrapping
+    // layer: only the unused one is reported, and turning the
+    // unused check off turns this off too.
+    let wrap = "pub service Clock {\n    fn now() -> u64\n}\n"
+    wrap.push("pub layer Clock.Wrap(seed_value: u64,")
+    wrap.push(" other_value: u64): Clock needs { Clock } {\n")
+    wrap.push("    fn now() -> u64 { seed_value }\n}\n")
+    assert count_rule(wrap, "unused-variable") == 1
+    let config = LintConfig.default()
+    config.check_unused = false
+    assert lint_with(wrap, config).is_empty()
+}
+
+test "negative unicode runs coalesce into one diagnostic" {
+    let src = "// a".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        src.push("\u{200b}")
+        i = i + 1
+    }
+    src.push("b\n")
+    assert count_rule(src, "unicode-control") == 1
+    let diags = lint(src)
+    let found = false
+    let d: u64 = 0
+    loop {
+        if d >= diags.len() { break }
+        if diags[d].rule == "unicode-control" {
+            found = diags[d].message.contains("1000 in a row")
+        }
+        d = d + 1
+    }
+    assert found
+    // Separated runs on one line are separate diagnostics.
+    let two = "// a\u{200b}\u{200b}b\u{200b}c\n"
+    assert count_rule(two, "unicode-control") == 2
+    // A bidirectional run keeps its error severity.
+    let bidi = "// a\u{202e}\u{202e}\u{202e}b\n"
+    assert count_rule(bidi, "unicode-control") == 1
+    assert severity_of(bidi, "unicode-control") == "error"
+}
+
+test "negative unicode diagnostics are capped per line" {
+    // Alternating visible and invisible characters cannot flood
+    // the report: twenty diagnostics plus one summary.
+    let src = "// ".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        src.push("a\u{200b}")
+        i = i + 1
+    }
+    src.push("\n")
+    assert count_rule(src, "unicode-control") == 21
+    let diags = lint(src)
+    let found = false
+    let d: u64 = 0
+    loop {
+        if d >= diags.len() { break }
+        if diags[d].message.contains("80 more on this line") {
+            found = true
+        }
+        d = d + 1
+    }
+    assert found
+    // The cap is per line, and a suppressed bidirectional
+    // control keeps the summary at error severity.
+    let bidi = "// ".clone()
+    i = 0
+    loop {
+        if i >= 30 { break }
+        bidi.push("a\u{202e}")
+        i = i + 1
+    }
+    bidi.push("\n")
+    assert count_rule(bidi, "unicode-control") == 21
+    assert severity_of(bidi, "unicode-control") == "error"
 }

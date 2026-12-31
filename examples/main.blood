@@ -7,7 +7,10 @@ namespace bloodstack_lint
 // With no FILE, source is read from stdin. The default mode lints
 // and prints one diagnostic per line. Exit status is 0 when clean,
 // 1 when diagnostics are reported or --check finds unformatted
-// input, and 2 for usage or input/output errors.
+// input, and 2 for usage or input/output errors. A double dash ends
+// option parsing, so a file whose name looks like an option can be
+// named safely instead of changing the configuration. There is no
+// config file or include mechanism to traverse.
 
 fn usage() -> str {
     let out = "".clone()
@@ -18,10 +21,12 @@ fn usage() -> str {
     out.push("  --write, -w         format FILEs in place\n")
     out.push("  --check             exit 1 when a FILE is not formatted\n")
     out.push("  --max-line-length N line length limit for the lint rule (default 100)\n")
+    out.push("  --display-width     measure line length in terminal columns\n")
     out.push("  --indent N          spaces per indent level when formatting (default 4)\n")
     out.push("  --allow-todo        do not report TODO-style comments\n")
     out.push("  --no-unused         do not report unused variables\n")
     out.push("  --unused-functions  also report unreferenced private functions\n")
+    out.push("  --                  treat the rest as FILEs\n")
     out.push("  --version           print the version\n")
     out.push("  --help, -h          print this help\n")
     out.push("\n")
@@ -29,9 +34,17 @@ fn usage() -> str {
     out
 }
 
+// Inputs larger than the library MAX_INPUT_BYTES are refused
+// instead of being loaded and processed without bound.
+
 fn read_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
     try {
-        .Ok(std.sys.Fs.read_text(path)?)
+        let text = std.sys.Fs.read_text(path)?
+        if text.len() > MAX_INPUT_BYTES {
+            .Err("file too large (limit 32 MiB): ${path}")
+        } else {
+            .Ok(text)
+        }
     } catch {
         std.sys.IoError { ..} => .Err("cannot read ${path}"),
         std.Malformed { ..} => .Err("not valid UTF-8: ${path}"),
@@ -49,9 +62,14 @@ fn write_file(path: str, text: str) -> Result<bool, str> needs { std.sys.Fs } {
 
 fn read_stdin() -> Result<str, str> needs { std.sys.Stdio } {
     try {
-        .Ok(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?)
+        let bytes = std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES + 1)?
+        if bytes.len() > MAX_INPUT_BYTES {
+            .Err("stdin too large (limit 32 MiB)")
+        } else {
+            .Ok(bytes.to_str()?)
+        }
     } catch {
-        std.sys.IoError { ..} => .Err("cannot read stdin"),
+        std.sys.IoError { ..} => .Err("cannot read stdin, or stdin too large (limit 32 MiB)"),
         std.Malformed { ..} => .Err("stdin is not valid UTF-8"),
     }
 }
@@ -60,6 +78,7 @@ struct Options {
     mode: str
     files: Vec<str>
     config: LintConfig
+    display_width: bool
     error: str
 }
 
@@ -68,12 +87,18 @@ fn parse_args(args: Vec<str>) -> Options {
     let mode_seen = "".clone()
     let files = Vec.new<str>()
     let config = LintConfig.default()
+    let display_width = false
     let error = "".clone()
+    let options_done = false
     let i: u64 = 0
     loop {
         if i >= args.len() { break }
         let arg = args[i].clone()
-        if arg == "--format" || arg == "--write" || arg == "-w" || arg == "--check" {
+        if options_done {
+            files.push(arg)
+        } else if arg == "--" {
+            options_done = true
+        } else if arg == "--format" || arg == "--write" || arg == "-w" || arg == "--check" {
             let wanted = if arg == "--format" {
                 "format".clone()
             } else if arg == "--check" {
@@ -87,6 +112,8 @@ fn parse_args(args: Vec<str>) -> Options {
             }
             mode_seen = wanted.clone()
             mode = wanted
+        } else if arg == "--display-width" {
+            display_width = true
         } else if arg == "--allow-todo" {
             config.allow_todo = true
         } else if arg == "--no-unused" {
@@ -99,8 +126,9 @@ fn parse_args(args: Vec<str>) -> Options {
                 break
             }
             let value = std.num.parse_u64(args[i + 1]) ?? 0
-            if value == 0 {
-                error = "${arg} needs a positive number"
+            let limit = if arg == "--indent" { 16 } else { 100000 }
+            if value == 0 || value > limit {
+                error = "${arg} needs a number from 1 to ${limit}"
                 break
             }
             if arg == "--indent" {
@@ -111,15 +139,15 @@ fn parse_args(args: Vec<str>) -> Options {
             i = i + 1
         } else if arg.starts_with("--max-line-length=") {
             let value = std.num.parse_u64(arg[18..arg.len()]) ?? 0
-            if value == 0 {
-                error = "--max-line-length needs a positive number"
+            if value == 0 || value > 100000 {
+                error = "--max-line-length needs a number from 1 to 100000"
                 break
             }
             config.max_line_length = value
         } else if arg.starts_with("--indent=") {
             let value = std.num.parse_u64(arg[9..arg.len()]) ?? 0
-            if value == 0 {
-                error = "--indent needs a positive number"
+            if value == 0 || value > 16 {
+                error = "--indent needs a number from 1 to 16"
                 break
             }
             config.indent_width = value
@@ -130,6 +158,9 @@ fn parse_args(args: Vec<str>) -> Options {
             files.push(arg)
         }
         i = i + 1
+    }
+    if error.is_empty() && display_width && mode != "lint" {
+        error = "--display-width only applies to lint mode".clone()
     }
     if error.is_empty() && mode == "format" && files.len() > 1 {
         error = "--format takes at most one FILE".clone()
@@ -151,7 +182,30 @@ fn parse_args(args: Vec<str>) -> Options {
             error = "--write cannot write stdin (-)".clone()
         }
     }
-    Options { mode, files, config, error }
+    Options { mode, files, config, display_width, error }
+}
+
+// The CLI already refuses input over MAX_INPUT_BYTES while
+// reading; routing through the capped library entry points keeps
+// that bound enforced at the library layer too, and a refusal is
+// an input error (exit 2), never a silent clean result.
+fn formatted_capped(
+    source: str,
+    config: LintConfig,
+) -> Result<str, str> {
+    format_capped(source, config, MAX_INPUT_BYTES)
+}
+
+fn linted_capped(
+    source: str,
+    opts: Options,
+) -> Result<Vec<Diagnostic>, str> {
+    let mode = if opts.display_width {
+        LineLengthMode.DisplayWidth
+    } else {
+        LineLengthMode.Codepoints
+    }
+    lint_capped_with_mode(source, opts.config, mode, MAX_INPUT_BYTES)
 }
 
 fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -167,6 +221,7 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let i: u64 = 0
     loop {
         if i >= args.len() { break }
+        if args[i] == "--" { break }
         if args[i] == "--help" || args[i] == "-h" || args[i] == "--version" {
             std.sys.Stdio.eprintln("bloodstack-lint: ${args[i]} must be the only argument")
             return 2
@@ -188,16 +243,29 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 return 2
             }
         }
-        if opts.mode == "format" {
-            std.sys.Stdio.write_out(format_with(input, opts.config)) ?? ()
-            return 0
-        }
-        if opts.mode == "check" {
-            if format_with(input, opts.config) == input { return 0 }
+        if opts.mode == "format" || opts.mode == "check" {
+            let formatted = match formatted_capped(input, opts.config) {
+                .Ok(text) => text,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
+                    return 2
+                }
+            }
+            if opts.mode == "format" {
+                std.sys.Stdio.write_out(formatted) ?? ()
+                return 0
+            }
+            if formatted == input { return 0 }
             std.sys.Stdio.eprintln("would reformat: <stdin>")
             return 1
         }
-        let diags = lint_with(input, opts.config)
+        let diags = match linted_capped(input, opts) {
+            .Ok(found) => found,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
+                return 2
+            }
+        }
         let d: u64 = 0
         loop {
             if d >= diags.len() { break }
@@ -221,11 +289,24 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             }
         }
         if path == "-" { path = "<stdin>".clone() }
-        if path == "-" { path = "<stdin>".clone() }
         if opts.mode == "format" {
-            std.sys.Stdio.write_out(format_with(input, opts.config)) ?? ()
+            match formatted_capped(input, opts.config) {
+                .Ok(text) => {
+                    std.sys.Stdio.write_out(text) ?? ()
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
+                    return 2
+                }
+            }
         } else if opts.mode == "write" {
-            let formatted = format_with(input, opts.config)
+            let formatted = match formatted_capped(input, opts.config) {
+                .Ok(text) => text,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
+                    return 2
+                }
+            }
             if formatted != input {
                 match write_file(path, formatted) {
                     .Ok(_) => std.sys.Stdio.eprintln("formatted ${path}"),
@@ -236,12 +317,27 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 }
             }
         } else if opts.mode == "check" {
-            if format_with(input, opts.config) != input {
-                std.sys.Stdio.write_out("would reformat: ${path}\n") ?? ()
-                status = 1
+            match formatted_capped(input, opts.config) {
+                .Ok(text) => {
+                    if text != input {
+                        std.sys.Stdio.write_out(
+                            "would reformat: ${path}\n") ?? ()
+                        status = 1
+                    }
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
+                    return 2
+                }
             }
         } else {
-            let diags = lint_with(input, opts.config)
+            let diags = match linted_capped(input, opts) {
+                .Ok(found) => found,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
+                    return 2
+                }
+            }
             let d: u64 = 0
             loop {
                 if d >= diags.len() { break }

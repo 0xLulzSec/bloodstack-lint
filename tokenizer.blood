@@ -7,7 +7,19 @@ namespace bloodstack_lint
 // skipped, but each token records its 1-based line, 1-based byte
 // column, and byte offset, so callers can recover exact positions.
 // String and comment contents are single tokens, which keeps braces
-// and markers inside them out of every later rule.
+// and markers inside them out of every later rule. Plain and byte
+// strings may span lines (the compiler accepts them), so a string
+// token ends at its closing quote or EOF, never at a newline; the
+// formatter then keeps every line it touches verbatim. A /* ... */
+// span is one comment token too, even though Blood has no block
+// comments, so lint can report it instead of lexing its contents
+// as code. Every literal
+// form Blood has is one token: plain and block strings, raw strings
+// with or without hashes, byte literals, and character literals.
+// A raw identifier such as r#type is one identifier token. A leading
+// byte order mark is skipped, as the compiler accepts it there, and
+// CR, LF, and CRLF each count as one line break, as they do for the
+// compiler, so code after a CR in a comment is still code.
 
 @derive(Copy, Eq)
 pub enum TokenKind {
@@ -100,71 +112,77 @@ fn byte_at(s: str, i: u64) -> u8 {
 }
 
 // Length of the multi-byte punctuation starting at i, or 0.
+fn starts_at(s: str, i: u64, text: str) -> bool {
+    if i + text.len() > s.len() { return false }
+    let k: u64 = 0
+    loop {
+        if k >= text.len() { break }
+        if s.byte(i + k) != text.byte(k) { return false }
+        k = k + 1
+    }
+    true
+}
+
 fn punct_len(s: str, i: u64) -> u64 {
-    let rest = s[i..s.len()]
-    if rest.starts_with("..=") || rest.starts_with("...") { return 3 }
+    let three = ["..=", "..."]
+    let k: u64 = 0
+    loop {
+        if k >= three.len() { break }
+        if starts_at(s, i, three[k]) { return 3 }
+        k = k + 1
+    }
     let two = [
         "..", "==", "!=", "<=", ">=", "&&", "||", "->", "=>", "+=", "-=",
         "*=", "/=", "%=", "??", "?.", "::", "<<", ">>", "**", "&=", "|=",
         "^=",
     ]
-    let k: u64 = 0
+    k = 0
     loop {
         if k >= two.len() { break }
-        if rest.starts_with(two[k]) { return 2 }
+        if starts_at(s, i, two[k]) { return 2 }
         k = k + 1
     }
     0
 }
 
-// Scan a quoted string starting at the opening quote. Returns the
-// offset just past the token and whether the closing quote was found.
-// Interpolation is tracked: inside ${ ... } the scanner is in code
-// mode, where nested strings and braces are handled, so a quote or
-// brace inside an interpolation never ends the outer string early.
-fn scan_string(s: str, start: u64) -> (u64, bool) {
-    let i = start + 1
-    let depth: u64 = 0
-    loop {
-        if i >= s.len() { return (i, false) }
-        let b = s.byte(i)
-        if depth == 0 {
-            if b == 92 {
-                i = i + 2
-            } else if b == 34 {
-                return (i + 1, true)
-            } else if b == 10 {
-                return (i, false)
-            } else if b == 36 && byte_at(s, i + 1) == 36 {
-                i = i + 2
-            } else if b == 36 && byte_at(s, i + 1) == 123 {
-                depth = 1
-                i = i + 2
-            } else {
-                i = i + 1
-            }
-        } else if b == 34 {
-            let nested = scan_string(s, i)
-            if !nested.1 { return (nested.0, false) }
-            i = nested.0
-        } else if raw_string_hashes(s, i) > 0 {
-            let nested = scan_raw_string(s, i, raw_string_hashes(s, i))
-            if !nested.1 { return (nested.0, false) }
-            i = nested.0
-        } else if b == 123 {
-            depth = depth + 1
-            i = i + 1
-        } else if b == 125 {
-            depth = depth - 1
-            i = i + 1
-        } else {
-            i = i + 1
-        }
-    }
+// One frame of the iterative literal scanner. Kind 0 is a plain
+// string, 1 is a block string, and 2 is an interpolation region
+// inside a string, where depth counts open braces. The scanner is
+// iterative with an explicit stack, so deeply nested interpolation
+// cannot overflow the call stack.
+struct ScanFrame {
+    kind: u64
+    depth: u64
 }
 
-// Scan a raw string r#"..."# (any hash count). The caller has checked
-// that s[start] is `r` and a quote follows the hashes.
+fn is_block_string_start(s: str, i: u64) -> bool {
+    starts_at(s, i, "\"\"\"")
+    && (byte_at(s, i + 3) == 10 || byte_at(s, i + 3) == 13)
+}
+
+fn raw_hash_count(s: str, start: u64) -> u64 {
+    let i = start + 1
+    let hashes: u64 = 0
+    loop {
+        if byte_at(s, i) != 35 { break }
+        hashes = hashes + 1
+        i = i + 1
+    }
+    hashes
+}
+
+fn is_raw_string_start(s: str, i: u64) -> bool {
+    if byte_at(s, i) != 114 { return false }
+    let hashes = raw_hash_count(s, i)
+    byte_at(s, i + 1 + hashes) == 34
+}
+
+fn is_byte_string_start(s: str, i: u64) -> bool {
+    byte_at(s, i) == 98 && byte_at(s, i + 1) == 34
+}
+
+// Scan a raw string r"..." or r#"..."# (any hash count, including
+// zero). The caller has checked the prefix.
 fn scan_raw_string(s: str, start: u64, hashes: u64) -> (u64, bool) {
     let i = start + 1 + hashes + 1
     loop {
@@ -182,16 +200,172 @@ fn scan_raw_string(s: str, start: u64, hashes: u64) -> (u64, bool) {
     }
 }
 
-fn raw_string_hashes(s: str, start: u64) -> u64 {
-    if byte_at(s, start) != 114 { return 0 }
-    let i = start + 1
-    let hashes: u64 = 0
+// Scan a byte literal. It has escapes like a plain string but no
+// interpolation, so a dollar inside it is a literal byte. Like a
+// plain string it may span lines; only EOF leaves it unterminated.
+// A trailing backslash at EOF is unterminated at s.len(), never
+// one past it (the caller slices source[start..end]).
+fn scan_byte_string(s: str, start: u64) -> (u64, bool) {
+    let i = start + 2
     loop {
-        if byte_at(s, i) != 35 { break }
-        hashes = hashes + 1
+        if i >= s.len() { return (s.len(), false) }
+        let b = s.byte(i)
+        if b == 92 {
+            if i + 1 >= s.len() { return (s.len(), false) }
+            i = i + 2
+        } else if b == 34 {
+            return (i + 1, true)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+// Scan a /* ... */ span. Blood has no block comments (the
+// compiler rejects /* outright), but the span is still one
+// comment token so its contents reach no code rule and the
+// formatter never rewrites them; lint reports the token as an
+// error. No nesting: the first */ closes, as in C. An unclosed
+// span runs to EOF with terminated=false.
+fn scan_block_comment(s: str, start: u64) -> (u64, bool) {
+    let i = start + 2
+    loop {
+        if i >= s.len() { return (s.len(), false) }
+        if s.byte(i) == 42 && byte_at(s, i + 1) == 47 {
+            return (i + 2, true)
+        }
         i = i + 1
     }
-    if hashes > 0 && byte_at(s, i) == 34 { hashes } else { 0 }
+}
+
+// Scan a character literal such as ';', '"', or an escaped form.
+// Contents are one token, so a brace, semicolon, quote, or comment
+// marker inside one never reaches a code rule.
+fn scan_char(s: str, start: u64) -> (u64, bool) {
+    let i = start + 1
+    loop {
+        if i >= s.len() { return (s.len(), false) }
+        let b = s.byte(i)
+        if b == 92 {
+            if i + 1 >= s.len() { return (s.len(), false) }
+            i = i + 2
+        } else if b == 39 {
+            return (i + 1, true)
+        } else if b == 10 || b == 13 {
+            return (i, false)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+// Scan a plain or block string starting at its opener. Interpolation
+// is tracked with the explicit stack: inside an interpolation region
+// the scanner is in code mode, where nested literals, comments, and
+// braces are handled, so a quote or brace inside an interpolation
+// never ends the outer string early. A doubled dollar is an escaped
+// dollar, never an interpolation opener.
+fn scan_stringlike(s: str, start: u64, kind: u64) -> (u64, bool) {
+    let frames = Vec.new<ScanFrame>()
+    frames.push(ScanFrame { kind, depth: 0 })
+    let i = start + if kind == 1 { 3 } else { 1 }
+    loop {
+        if i >= s.len() || frames.is_empty() { return (s.len(), false) }
+        let top = frames[frames.len() - 1].clone()
+        let b = s.byte(i)
+        if top.kind == 2 {
+            if is_block_string_start(s, i) {
+                frames.push(ScanFrame { kind: 1, depth: 0 })
+                i = i + 3
+            } else if b == 34 {
+                frames.push(ScanFrame { kind: 0, depth: 0 })
+                i = i + 1
+            } else if is_byte_string_start(s, i)
+            || is_raw_string_start(s, i) || b == 39
+            {
+                let leaf = if b == 39 {
+                    scan_char(s, i)
+                } else if is_byte_string_start(s, i) {
+                    scan_byte_string(s, i)
+                } else {
+                    scan_raw_string(s, i, raw_hash_count(s, i))
+                }
+                if !leaf.1 { return leaf }
+                i = leaf.0
+            } else if b == 47 && byte_at(s, i + 1) == 47 {
+                loop {
+                    if i >= s.len() { break }
+                    if s.byte(i) == 10 || s.byte(i) == 13 { break }
+                    i = i + 1
+                }
+            } else if b == 47 && byte_at(s, i + 1) == 42 {
+                let leaf = scan_block_comment(s, i)
+                if !leaf.1 { return leaf }
+                i = leaf.0
+            } else if b == 123 {
+                frames[frames.len() - 1].depth = top.depth + 1
+                i = i + 1
+            } else if b == 125 {
+                i = i + 1
+                if top.depth <= 1 {
+                    let _ = frames.pop() ?? ScanFrame { kind: 0, depth: 0 }
+                    if frames.is_empty() { return (i, true) }
+                } else {
+                    frames[frames.len() - 1].depth = top.depth - 1
+                }
+            } else {
+                i = i + 1
+            }
+        } else if b == 92 {
+            if i + 1 >= s.len() { return (s.len(), false) }
+            i = i + 2
+        } else if top.kind == 1 && starts_at(s, i, "\"\"\"") {
+            i = i + 3
+            let _ = frames.pop() ?? ScanFrame { kind: 0, depth: 0 }
+            if frames.is_empty() { return (i, true) }
+        } else if top.kind == 0 && b == 34 {
+            i = i + 1
+            let _ = frames.pop() ?? ScanFrame { kind: 0, depth: 0 }
+            if frames.is_empty() { return (i, true) }
+        } else if b == 36 && byte_at(s, i + 1) == 36 {
+            i = i + 2
+        } else if b == 36 && byte_at(s, i + 1) == 123 {
+            frames.push(ScanFrame { kind: 2, depth: 1 })
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+fn scan_string(s: str, start: u64) -> (u64, bool) {
+    scan_stringlike(s, start, 0)
+}
+
+// Scan any literal starting at start. The caller has checked that a
+// literal starts there.
+fn scan_literal(s: str, start: u64) -> (u64, bool) {
+    if is_block_string_start(s, start) {
+        scan_stringlike(s, start, 1)
+    } else if byte_at(s, start) == 34 {
+        scan_stringlike(s, start, 0)
+    } else if is_byte_string_start(s, start) {
+        scan_byte_string(s, start)
+    } else if is_raw_string_start(s, start) {
+        scan_raw_string(s, start, raw_hash_count(s, start))
+    } else {
+        scan_char(s, start)
+    }
+}
+
+fn is_literal_start(s: str, i: u64) -> bool {
+    byte_at(s, i) == 34 || byte_at(s, i) == 39
+    || is_byte_string_start(s, i) || is_raw_string_start(s, i)
+}
+
+fn is_raw_ident_start(s: str, i: u64) -> bool {
+    byte_at(s, i) == 114 && byte_at(s, i + 1) == 35
+    && is_ident_start(byte_at(s, i + 2))
 }
 
 fn scan_number(s: str, start: u64) -> u64 {
@@ -248,14 +422,26 @@ pub fn tokenize(source: str) -> Vec<Token> {
     let i: u64 = 0
     let line: u64 = 1
     let line_start: u64 = 0
+    // A leading byte order mark is accepted by the compiler and is
+    // not part of the first token.
+    if starts_at(source, 0, "\u{feff}") {
+        i = 3
+        line_start = 3
+    }
     loop {
         if i >= source.len() { break }
         let b = source.byte(i)
-        if is_space_byte(b) {
-            if b == 10 {
-                line = line + 1
-                line_start = i + 1
+        if b == 13 || b == 10 {
+            if b == 13 && byte_at(source, i + 1) == 10 {
+                i = i + 2
+            } else {
+                i = i + 1
             }
+            line = line + 1
+            line_start = i
+            continue
+        }
+        if b == 32 || b == 9 {
             i = i + 1
             continue
         }
@@ -267,22 +453,34 @@ pub fn tokenize(source: str) -> Vec<Token> {
         if b == 47 && byte_at(source, i + 1) == 47 {
             kind = TokenKind.Comment
             loop {
-                if i >= source.len() || source.byte(i) == 10 { break }
+                if i >= source.len() { break }
+                if source.byte(i) == 10 || source.byte(i) == 13 { break }
                 i = i + 1
             }
-        } else if b == 34 {
-            kind = TokenKind.StringLit
-            let scanned = scan_string(source, i)
+        } else if b == 47 && byte_at(source, i + 1) == 42 {
+            kind = TokenKind.Comment
+            let scanned = scan_block_comment(source, i)
             i = scanned.0
             terminated = scanned.1
-        } else if raw_string_hashes(source, i) > 0 {
+        } else if is_literal_start(source, i) {
             kind = TokenKind.StringLit
-            let scanned = scan_raw_string(source, i, raw_string_hashes(source, i))
+            let scanned = scan_literal(source, i)
             i = scanned.0
             terminated = scanned.1
+        } else if is_raw_ident_start(source, i) {
+            i = i + 2
+            loop {
+                if i >= source.len() || !is_ident_byte(source.byte(i)) {
+                    break
+                }
+                i = i + 1
+            }
+            kind = TokenKind.Ident
         } else if is_ident_start(b) {
             loop {
-                if i >= source.len() || !is_ident_byte(source.byte(i)) { break }
+                if i >= source.len() || !is_ident_byte(source.byte(i)) {
+                    break
+                }
                 i = i + 1
             }
             let word = source[start..i]
@@ -294,12 +492,17 @@ pub fn tokenize(source: str) -> Vec<Token> {
             let plen = punct_len(source, i)
             i = i + if plen > 0 { plen } else { 1 }
         }
-        // Advance the line counter over any newlines inside the token
-        // (raw strings can span lines).
+        // Advance the line counter over any line breaks inside the
+        // token (raw and block strings can span lines). A CRLF pair
+        // inside a literal is one break.
         let j = start
         loop {
             if j >= i { break }
-            if source.byte(j) == 10 {
+            if source.byte(j) == 13 {
+                line = line + 1
+                if j + 1 < i && source.byte(j + 1) == 10 { j = j + 1 }
+                line_start = j + 1
+            } else if source.byte(j) == 10 {
                 line = line + 1
                 line_start = j + 1
             }
@@ -330,4 +533,27 @@ pub fn token_texts(source: str) -> Vec<str> {
         i = i + 1
     }
     out
+}
+
+// Capped tokenizer for untrusted source: oversized input is
+// refused before scanning, never truncated into a token stream
+// that could look like a complete shorter source.
+pub fn tokenize_capped(
+    source: str,
+    max_bytes: u64,
+) -> Result<Vec<Token>, str> {
+    if !input_within_cap(source, max_bytes) {
+        return .Err(input_too_large_error(source, max_bytes))
+    }
+    .Ok(tokenize(source))
+}
+
+pub fn token_texts_capped(
+    source: str,
+    max_bytes: u64,
+) -> Result<Vec<str>, str> {
+    if !input_within_cap(source, max_bytes) {
+        return .Err(input_too_large_error(source, max_bytes))
+    }
+    .Ok(token_texts(source))
 }
