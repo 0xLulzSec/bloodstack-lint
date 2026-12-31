@@ -72,9 +72,10 @@ never silently last-wins. `-` as a file argument reads stdin, and
 changing the configuration. Inputs over 32 MiB are refused.
 There is no config file, no include mechanism, and no inline
 suppression comment, so source text cannot downgrade a rule.
-`--write` does not follow a symlink at the target path: the link
-itself is replaced with a regular file and the link target is left
-untouched.
+`--write` refuses a symlink at the target path instead of
+following it, and replaces a regular file atomically, so a crash
+or a concurrent reader sees the old file or the new one, never a
+partial write.
 
 Options:
 
@@ -131,7 +132,6 @@ The public surface:
 | `tokenize_capped`, `token_texts_capped` | capped tokenizer entry points |
 | `is_clean_capped` | capped clean check |
 | `input_within_cap`, `effective_input_cap`, `MAX_INPUT_BYTES` | the input cap itself (32 MiB hard ceiling) |
-| `MAX_DIAGNOSTICS_PER_RULE` | report bound per rule per file (100 plus one summary) |
 | `lint_with_mode`, `LineLengthMode` | line length by codepoints or display width |
 | `display_width`, `display_width_with_tab` | terminal column width of text |
 
@@ -140,7 +140,8 @@ The public surface:
 `check_unused_functions: false`. Set fields on the value and pass it to
 `lint_with` or `format_with`. Numeric fields are capped where an
 absurd value would disable a rule or exhaust memory:
-`max_line_length` at 100000, `indent_width` at 16, and the indent
+`max_line_length` at 100000, `indent_width` at 16,
+`max_blank_lines` at 10, and the indent
 depth the formatter emits at 64 levels. Diagnostic severities are
 fixed by the rules; there is no severity setting.
 
@@ -160,21 +161,22 @@ layer and always on in the CLI.
 | Rule | Severity | What it reports |
 |---|---|---|
 | `naming` | warning | functions, methods, variables (including pattern, parameter, closure, match-arm, catch-arm, and `if`/`while` `is` bindings), struct and variant fields, namespace segments, and layer state parameters in snake_case; types, enum variants, type parameters, services, and layers (including wrapping-layer segments) in PascalCase; constants in UPPER_SNAKE_CASE |
-| `unused-variable` | warning | a `let`, `for`, match-arm, catch-arm, or `if`/`while` `is` binding, or a layer state parameter, with no use inside its scope; names starting with `_` are exempt, and names used inside string interpolation count as used |
+| `unused-variable` | warning | a `let`, `for`, match-arm, catch-arm, or `if`/`while` `is` binding, a function, closure, or layer state parameter, or a private constant, with no use inside its scope after its own initializer; names starting with `_` are exempt, and names used inside string interpolation (including after a newline in a multi-line string) count as used |
+| `unused-member` | warning | a private struct field or enum variant (or a field of a private type) with no member or label use in this source; public API fields and variants are exempt |
 | `unused-function` | warning | a private function never referenced in the source (opt-in, see below) |
 | `line-too-long` | warning | lines longer than `max_line_length` codepoints, or display columns with `--display-width` / `LineLengthMode.DisplayWidth` |
 | `trailing-whitespace` | warning | spaces or tabs at the end of a line |
 | `tab-indentation` | warning | tabs in leading indentation |
-| `todo-comment` | warning | `TODO`, `FIXME`, `XXX`, or `HACK` in a comment, matched case-insensitively and through combining-mark, invisible, tag-character, digit (including fullwidth, circled, superscript, subscript, mathematical, and segmented digit forms, and the decimal digits of every other script), separator (`T.O.D.O`, `T-O-D-O`, `TO_DO`), and homoglyph spellings (Cyrillic, Greek, Armenian, Cherokee, Coptic, Lisu, Georgian, Runic, Gothic, Old Italic, Canadian syllabic, accented, small-caps, modifier and subscript letters, fullwidth, circled, squared and negative squared, regional-indicator, letterlike, mathematical alphanumeric, Deseret, Osage, Adlam, Warang Citi, Vithkuqi, Old Hungarian, Hanifi Rohingya, Shavian, Medefaidrin, Glagolitic, Osmanya, Todhri, Garay, Beria Erfe, NKo, and Tifinagh, the capital rams horn, Latin and modifier letters with hook, stroke, curl, tail, and palatal or retroflex marks, and phonetic vowel forms); digit spellings also fold through other number forms whose value is a leet digit (ancient, enclosed, dingbat, and yangqin forms); Unicode punctuation (astral script punctuation included), every Unicode symbol (mathematical, currency, modifier, and other symbols, astral ones included), private-use and unassigned characters, arrows, box lines, and fullwidth, halfwidth, and small-form punctuation separate marker letters like their ASCII shapes; Indic, Arabic, Hebrew, and every other combining mark attaches to the letter before it instead of breaking a marker |
+| `todo-comment` | warning | `TODO`, `FIXME`, `XXX`, or `HACK` in a comment, matched case-insensitively and through combining-mark, invisible, tag-character, digit, separator (`T.O.D.O`, `T-O-D-O`, `TO_DO`), and homoglyph spellings (Cyrillic, Greek, Armenian, Cherokee, Coptic, accented, small-caps, modifier and subscript letters, fullwidth, circled, squared and negative squared, regional-indicator, letterlike, and mathematical alphanumeric) |
 | `brace-spacing` | warning | `{` glued to the previous token, or a word glued to `}` |
 | `unneeded-semicolon` | warning | semicolons, which Blood does not need |
-| `blank-lines` | warning | more than `max_blank_lines` blank lines in a row |
+| `blank-lines` | warning | more than `max_blank_lines` blank lines in a row (the limit is capped at 10) |
 | `final-newline` | warning | a file that does not end with a newline |
 | `line-ending` | warning | CRLF or CR line endings, reported at the first one |
 | `unterminated-string` | error | a string or character literal with no closing quote (plain and byte strings may span lines; only EOF leaves one unterminated) |
 | `block-comment` | error | a `/* ... */` span, which Blood does not have; write each line as a `//` comment (the span is still one token, so its contents reach no code rule) |
 | `non-ascii-identifier` | error | a non-ASCII character in code, where the compiler requires ASCII outside strings and comments |
-| `unicode-control` | error or warning | bidirectional embedding, override, or isolate controls anywhere in the source (error); zero-width and invisible characters (including word joiner, invisible operators, deprecated and other format characters, soft hyphen, combining grapheme joiner, tag characters, hangul fillers, line and paragraph separators, noncharacters in any plane, and a variation selector after an ordinary letter), direction marks, control characters (escape, C1, and friends; one diagnostic per line naming the count), or a byte order mark away from the start of the file (warning); a ZWJ joining two emoji or following a virama, a ZWNJ between joiner-script letters, and a variation selector in an emoji, keycap, or ideograph sequence are grapheme orthography, not reported; adjacent characters with the same verdict coalesce into one diagnostic naming the run length, and a line reports at most twenty plus a summary of the rest |
+| `unicode-control` | error or warning | bidirectional embedding, override, or isolate controls anywhere in the source (error); zero-width and invisible characters (including word joiner, soft hyphen, combining grapheme joiner, and tag characters), direction marks, or a byte order mark away from the start of the file (warning); a ZWJ joining two emoji or following a virama and a ZWNJ between joiner-script letters are grapheme orthography, not reported; adjacent characters with the same verdict coalesce into one diagnostic naming the run length, and a line reports at most twenty plus a summary of the rest |
 
 Rules run on the token stream, so markers inside strings and comments
 never trigger code rules: a `TODO` inside a string literal is fine, and
@@ -193,29 +195,24 @@ cannot forge a second diagnostic or drive the terminal.
 The unused-variable check is a scope-aware heuristic over one source
 text at a time. A binding is reported when no use of its name falls
 inside its scope (its block, loop body, match block, or `if`/`while`
-body) after its declaration, unless a later binding of the same name
-shadows that use. Function and closure parameters shadow without
-being reported themselves; layer state parameters are reported
-when the layer body never uses them, since dead state is a
-configuration the service silently ignores (rename it with a
-leading `_` to exempt it). Member, field, and label names are not
-uses, so a field or method call named like a local cannot mask it,
-and two bindings of one name in different scopes are judged
-independently. `unused-function` stays a whole-source reference
-count and opt-in: a private helper called from another file of the
-same package looks unreferenced in its own file. A name in a
+body) at or after the end of its own initializer — a use inside
+the initializer refers to an outer binding, never to itself —
+unless a later binding of the same name shadows that use.
+Function, closure, and layer state parameters are reported when
+the body never uses them (a declaration without a body, such as a
+trait method, reports nothing; rename a parameter with a leading
+`_` to exempt it), and so are private constants and private
+struct fields and enum variants. Member, field, and label names
+are not uses of a local, so a field or method call named like a
+local cannot mask it, and two bindings of one name in different
+scopes are judged independently. `unused-function` is opt-in and
+judged by reachability from public functions, `main`, and
+top-level uses, so a recursive call or a mutually recursive cycle
+with no outside caller does not keep a function alive; a private
+helper called from another file of the same package still looks
+unreferenced in its own file. A name in a
 diagnostic message is truncated past 64 characters, so a very long
-identifier cannot flood the report. The report itself is bounded
-per rule per file: the first `MAX_DIAGNOSTICS_PER_RULE` (100)
-diagnostics of each rule are reported at their positions and the
-rest fold into one summary per rule naming how many more there
-were, at the highest suppressed severity, so a diagnostic per
-line for a megabyte cannot flood the report and an error past
-the cap is never hidden behind warnings. Generation is bounded
-too: each rule buffers at most a thousand diagnostics while
-scanning and counts the rest into the same summary, so a hostile
-file does not build and sort a diagnostic per line before the
-report cap applies.
+identifier cannot flood the report.
 
 Line length counts codepoints by default. The optional
 display-width mode counts terminal columns instead: wide and
@@ -240,7 +237,8 @@ touches the inside of a string or comment. It only:
 
 - normalizes line endings to LF outside literals, preserving a CR
   that is string content byte for byte,
-- strips trailing whitespace and collapses blank-line runs to one,
+- strips trailing whitespace and collapses blank-line runs to
+  at most `max_blank_lines` (default 2, capped at 10),
 - re-indents each line from brace, paren, and bracket depth, with one
   extra level for continuation lines after an operator,
 - normalizes spacing between tokens on a line: around operators,
@@ -298,6 +296,20 @@ cd examples && blood build -o /tmp/bloodstack-lint && cd ..
 /tmp/bloodstack-lint --check *.blood examples/main.blood
 bash ci-smoke.sh
 ```
+
+`scripts/release-gate.sh` is the fail-closed release gate: CI pin
+check (actions by commit SHA, Blood tarball by sha256),
+`ANTI_PATTERNS.sh`, `SHA256SUMS` verification, then
+`blood check` + `blood test`. A missing tool or pin fails the gate
+instead of skipping. Regenerate `SHA256SUMS` after any change:
+
+```bash
+find . -type f -not -path './.git/*' -not -name SHA256SUMS | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS
+```
+
+A leading UTF-8 byte order mark is accepted and preserved by the
+formatter; a BOM anywhere else is reported (`unicode-control`) and
+never becomes a token.
 
 Tested with Blood toolchain 0.0.28.
 

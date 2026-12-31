@@ -445,6 +445,16 @@ pub fn tokenize(source: str) -> Vec<Token> {
             i = i + 1
             continue
         }
+        // A byte order mark between tokens (a second leading BOM, or
+        // one mid-file) is not a token either; lint_unicode reports
+        // every BOM away from offset 0, so skipping it here does not
+        // let it pass silently, and it cannot pollute the token
+        // stream or the formatter. BOMs inside strings/comments are
+        // content and never reach this branch.
+        if starts_at(source, i, "\u{feff}") {
+            i = i + 3
+            continue
+        }
         let start = i
         let tok_line = line
         let tok_col = i - line_start + 1

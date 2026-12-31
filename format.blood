@@ -6,7 +6,8 @@ namespace bloodstack_lint
 // reorders tokens, and never touches the inside of a string or
 // comment. It only:
 //   - normalizes line endings to LF,
-//   - strips trailing whitespace and collapses blank-line runs,
+//   - strips trailing whitespace and collapses blank-line runs
+//     to at most max_blank_lines (capped, see LintConfig),
 //   - re-indents each line from brace, paren, and bracket depth,
 //   - normalizes spacing between tokens on a line,
 //   - ends the output with exactly one newline.
@@ -300,6 +301,11 @@ fn normalize_line_endings(source: str) -> str {
 }
 
 pub fn format_with(source: str, config: LintConfig) -> str {
+    // A leading byte order mark is accepted by the compiler and is
+    // not a token; preserve it in the output instead of silently
+    // dropping it on --write. A BOM anywhere else is reported by
+    // lint (unicode-control), never normalized away here.
+    let bom = source.starts_with("\u{feff}")
     let text = normalize_line_endings(source)
     let tokens = tokenize(text)
     // An unterminated string/comment token means the tokenizer cannot
@@ -346,7 +352,6 @@ pub fn format_with(source: str, config: LintConfig) -> str {
     let bracket: u64 = 0
     let blank_run: u64 = 0
     let prev_ends_operator = false
-    let prev_was_blank = true
     let tok_idx: u64 = 0
 
     let idx: u64 = 0
@@ -372,14 +377,14 @@ pub fn format_with(source: str, config: LintConfig) -> str {
             }
             out_lines.push("${lines[idx]}${ending}")
             blank_run = 0
-            prev_was_blank = false
             prev_ends_operator = false
         } else if line_tokens.is_empty() {
-            if !out_lines.is_empty() && !prev_was_blank {
+            if !out_lines.is_empty() {
                 blank_run = blank_run + 1
-                if blank_run <= 1 { out_lines.push("".clone()) }
+                if blank_run <= effective_max_blank_lines(config) {
+                    out_lines.push("".clone())
+                }
             }
-            prev_was_blank = true
             prev_ends_operator = false
         } else {
             let closers: u64 = 0
@@ -404,7 +409,6 @@ pub fn format_with(source: str, config: LintConfig) -> str {
             let rendered = render_line(line_tokens.clone())
             out_lines.push("${indent_str(config.indent_width, level)}${rendered}")
             blank_run = 0
-            prev_was_blank = false
             prev_ends_operator = ends_with_operator(line_tokens)
         }
         // Depth follows every token, verbatim lines included.
@@ -436,8 +440,16 @@ pub fn format_with(source: str, config: LintConfig) -> str {
         if !out_lines[out_lines.len() - 1].is_empty() { break }
         let _ = out_lines.pop() ?? "".clone()
     }
-    if out_lines.is_empty() { return "".clone() }
+    if out_lines.is_empty() {
+        if bom { return "\u{feff}\n".clone() }
+        return "".clone()
+    }
     let out = "".clone()
+    // A verbatim first line (multi-line literal) still carries the
+    // BOM in its raw text; only prepend when rendering dropped it.
+    if bom && !out_lines[0].starts_with("\u{feff}") {
+        out.push("\u{feff}")
+    }
     let o: u64 = 0
     loop {
         if o >= out_lines.len() { break }
