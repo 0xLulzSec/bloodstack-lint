@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_lint; not part of the library.
+Package {
+    name: "bloodstack_lint_example"
+    version: "0.1.0"
+    entry: "bloodstack_lint.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bloodstack_lint", source: .Path { path: ".." }, caps: [] }
+    ]
+}

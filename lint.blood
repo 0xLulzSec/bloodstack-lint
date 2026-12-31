@@ -1,0 +1,516 @@
+namespace bloodstack_lint
+
+// Lint rules over Blood source text.
+//
+// Rules run on the token stream plus a line pass, so markers inside
+// strings and comments never trigger code rules, and code markers
+// never trigger comment rules. The unused checks are heuristics over
+// one source text: a binding whose name occurs once is reported.
+// Names starting with an underscore are exempt.
+
+pub const VERSION: str = "0.1.0"
+
+pub struct LintConfig {
+    pub max_line_length: u64
+    pub indent_width: u64
+    pub max_blank_lines: u64
+    pub allow_todo: bool
+    pub check_unused: bool
+    pub check_unused_functions: bool
+}
+
+pub fn LintConfig.default() -> LintConfig {
+    LintConfig {
+        max_line_length: 100,
+        indent_width: 4,
+        max_blank_lines: 2,
+        allow_todo: false,
+        check_unused: true,
+        check_unused_functions: false,
+    }
+}
+
+pub fn LintConfig.new() -> LintConfig { LintConfig.default() }
+
+pub struct Diagnostic {
+    pub rule: str
+    pub severity: str
+    pub line: u64
+    pub col: u64
+    pub message: str
+}
+
+pub fn format_diagnostic(path: str, d: Diagnostic) -> str {
+    "${path}:${d.line}:${d.col}: ${d.severity} [${d.rule}] ${d.message}"
+}
+
+fn push_diag(
+    mut diags: Vec<Diagnostic>,
+    rule: str,
+    severity: str,
+    line: u64,
+    col: u64,
+    message: str,
+) {
+    diags.push(Diagnostic {
+            rule: rule.clone(),
+            severity: severity.clone(),
+            line,
+            col,
+            message: message.clone(),
+    })
+}
+
+fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if (s.byte(i) & 192) != 128 { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+fn is_lower_byte(b: u8) -> bool { b >= 97 && b <= 122 }
+fn is_upper_byte(b: u8) -> bool { b >= 65 && b <= 90 }
+
+pub fn is_snake_case(name: str) -> bool {
+    if name.is_empty() { return false }
+    if name == "_" { return true }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        if ! (is_lower_byte(b) || is_digit_byte(b) || b == 95) { return false }
+        if b == 95 && i + 1 < name.len() && name.byte(i + 1) == 95 {
+            return false
+        }
+        i = i + 1
+    }
+    let first = name.byte(0)
+    if ! (is_lower_byte(first) || first == 95) { return false }
+    name.byte(name.len() - 1) != 95
+}
+
+pub fn is_pascal_case(name: str) -> bool {
+    if name.is_empty() || !is_upper_byte(name.byte(0)) { return false }
+    let i: u64 = 1
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        if ! (is_upper_byte(b) || is_lower_byte(b) || is_digit_byte(b)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn is_upper_snake_case(name: str) -> bool {
+    if name.is_empty() || !is_upper_byte(name.byte(0)) { return false }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        if ! (is_upper_byte(b) || is_digit_byte(b) || b == 95) { return false }
+        i = i + 1
+    }
+    name.byte(name.len() - 1) != 95
+}
+
+fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+}
+
+fn lint_lines(source: str, config: LintConfig, mut diags: Vec<Diagnostic>) {
+    let lines = source.split("\n")
+    let total = if source.ends_with("\n") && lines.len() > 0 {
+        lines.len() - 1
+    } else {
+        lines.len()
+    }
+    let blank_run: u64 = 0
+    let idx: u64 = 0
+    loop {
+        if idx >= total { break }
+        let raw = strip_cr(lines[idx])
+        let line_no = idx + 1
+        if lines[idx].ends_with("\r") && idx == 0 {
+            push_diag(mut diags, "line-ending", "warning", line_no, 1,
+                "CRLF line endings; use LF")
+        }
+        if char_len(raw) > config.max_line_length {
+            push_diag(mut diags, "line-too-long", "warning", line_no,
+                config.max_line_length + 1,
+                "line has ${char_len(raw)} characters, limit is ${config.max_line_length}")
+        }
+        let end = raw.len()
+        if end > 0 && (raw.byte(end - 1) == 32 || raw.byte(end - 1) == 9) {
+            let col = end
+            loop {
+                if col == 0 { break }
+                let b = raw.byte(col - 1)
+                if b != 32 && b != 9 { break }
+                col = col - 1
+            }
+            push_diag(mut diags, "trailing-whitespace", "warning", line_no,
+                col + 1, "trailing whitespace")
+        }
+        let j: u64 = 0
+        loop {
+            if j >= raw.len() { break }
+            let b = raw.byte(j)
+            if b == 9 {
+                push_diag(mut diags, "tab-indentation", "warning", line_no,
+                    j + 1, "tab in indentation; use spaces")
+                break
+            }
+            if b != 32 { break }
+            j = j + 1
+        }
+        if raw.trim().is_empty() {
+            blank_run = blank_run + 1
+            if blank_run > config.max_blank_lines {
+                push_diag(mut diags, "blank-lines", "warning", line_no, 1,
+                    "more than ${config.max_blank_lines} blank lines in a row")
+            }
+        } else {
+            blank_run = 0
+        }
+        idx = idx + 1
+    }
+    if !source.is_empty() && !source.ends_with("\n") {
+        push_diag(mut diags, "final-newline", "warning", total, 1,
+            "file does not end with a newline")
+    }
+}
+
+fn marker_col(comment: str, marker: str) -> u64 {
+    let found = try comment.find(marker)
+    match found { .Ok(at) => at + 1, .Err(_) => 0 }
+}
+
+fn lint_comment(
+    tok: Token,
+    config: LintConfig,
+    mut diags: Vec<Diagnostic>,
+) {
+    if config.allow_todo { return }
+    let markers = ["TODO", "FIXME", "XXX", "HACK"]
+    let i: u64 = 0
+    loop {
+        if i >= markers.len() { break }
+        let at = marker_col(tok.text, markers[i])
+        if at > 0 {
+            push_diag(mut diags, "todo-comment", "warning", tok.line,
+                tok.col + at - 1, "${markers[i]} comment left in source")
+            return
+        }
+        i = i + 1
+    }
+}
+
+struct Binding {
+    name: str
+    line: u64
+    col: u64
+    is_function: bool
+    is_public: bool
+}
+
+fn token_at(tokens: Vec<Token>, i: u64) -> Token {
+    if i < tokens.len() {
+        tokens[i].clone()
+    } else {
+        Token {
+            kind: TokenKind.Punct,
+            text: "".clone(),
+            line: 0,
+            col: 0,
+            offset: 0,
+            terminated: true,
+        }
+    }
+}
+
+fn check_name(
+    mut diags: Vec<Diagnostic>,
+    tok: Token,
+    style: str,
+    what: str,
+) {
+    let ok = match style {
+        "snake" => is_snake_case(tok.text),
+        "pascal" => is_pascal_case(tok.text),
+        _ => is_upper_snake_case(tok.text),
+    }
+    if !ok {
+        let want = match style {
+            "snake" => "snake_case",
+            "pascal" => "PascalCase",
+            _ => "UPPER_SNAKE_CASE",
+        }
+        push_diag(mut diags, "naming", "warning", tok.line, tok.col,
+            "${what} `${tok.text}` should be ${want}")
+    }
+}
+
+// Names inside string interpolation count as uses: "${total}" and
+// "$total" both reference the binding. Raw strings do not
+// interpolate, so they are skipped.
+fn count_interpolated(text: str, mut counts: Map<str, u64>) {
+    if text.starts_with("r#") || text.starts_with("r\"") { return }
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == 36 && i + 1 < text.len() {
+            if text.byte(i + 1) == 123 {
+                let depth: u64 = 1
+                let j = i + 2
+                loop {
+                    if j >= text.len() || depth == 0 { break }
+                    if text.byte(j) == 34 {
+                        j = scan_string(text, j).0
+                        continue
+                    }
+                    if text.byte(j) == 123 { depth = depth + 1 }
+                    if text.byte(j) == 125 { depth = depth - 1 }
+                    j = j + 1
+                }
+                let inner = if depth == 0 && j >= i + 3 {
+                    text[i + 2..j - 1]
+                } else {
+                    text[i + 2..text.len()]
+                }
+                let inner_tokens = tokenize(inner)
+                let k: u64 = 0
+                loop {
+                    if k >= inner_tokens.len() { break }
+                    if inner_tokens[k].kind == TokenKind.Ident {
+                        let name = inner_tokens[k].text.clone()
+                        let seen = counts.lookup(name)
+                        counts.insert(name, (seen ?? 0) + 1)
+                    }
+                    k = k + 1
+                }
+                i = j
+                continue
+            }
+            if is_ident_start(text.byte(i + 1)) {
+                let j = i + 1
+                loop {
+                    if j >= text.len() || !is_ident_byte(text.byte(j)) { break }
+                    j = j + 1
+                }
+                let name = text[i + 1..j].clone()
+                let seen = counts.lookup(name)
+                counts.insert(name, (seen ?? 0) + 1)
+                i = j
+                continue
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn lint_tokens(
+    tokens: Vec<Token>,
+    config: LintConfig,
+    mut diags: Vec<Diagnostic>,
+) {
+    let counts = Map.new<str, u64>()
+    let i: u64 = 0
+    loop {
+        if i >= tokens.len() { break }
+        if tokens[i].kind == TokenKind.Ident {
+            let name = tokens[i].text.clone()
+            let seen = counts.lookup(name)
+            counts.insert(name, (seen ?? 0) + 1)
+        } else if tokens[i].kind == TokenKind.StringLit {
+            count_interpolated(tokens[i].text, mut counts)
+        }
+        i = i + 1
+    }
+
+    let bindings = Vec.new<Binding>()
+    i = 0
+    loop {
+        if i >= tokens.len() { break }
+        let tok = tokens[i].clone()
+        let next = token_at(tokens, i + 1)
+        let after = token_at(tokens, i + 2)
+        if tok.kind == TokenKind.Comment {
+            lint_comment(tok, config, mut diags)
+        } else if tok.kind == TokenKind.StringLit && !tok.terminated {
+            push_diag(mut diags, "unterminated-string", "error", tok.line,
+                tok.col, "string literal is not terminated")
+        } else if tok.text == ";" {
+            push_diag(mut diags, "unneeded-semicolon", "warning", tok.line,
+                tok.col, "semicolons are not needed in Blood")
+        } else if tok.text == "{"
+        && i > 0
+        && tokens[i - 1].line == tok.line
+        && tokens[i - 1].col + tokens[i - 1].text.len() == tok.col
+        && tokens[i - 1].text != "("
+        && tokens[i - 1].text != "["
+        && tokens[i - 1].text != "{"
+        {
+            push_diag(mut diags, "brace-spacing", "warning", tok.line,
+                tok.col, "put a space before `{`")
+        } else if tok.text == "}"
+        && next.line == tok.line
+        && tok.col + 1 == next.col
+        && (next.kind == TokenKind.Ident || next.kind == TokenKind.Keyword)
+        {
+            push_diag(mut diags, "brace-spacing", "warning", next.line,
+                next.col, "put a space after `}`")
+        }
+
+        if tok.kind == TokenKind.Keyword && tok.text == "namespace" {
+            let j = i + 1
+            loop {
+                let seg = token_at(tokens, j)
+                if seg.kind != TokenKind.Ident { break }
+                check_name(mut diags, seg, "snake", "namespace segment")
+                if token_at(tokens, j + 1).text != "." { break }
+                j = j + 2
+            }
+        } else if tok.kind == TokenKind.Keyword && tok.text == "fn"
+        && next.kind == TokenKind.Ident
+        {
+            let is_public = i > 0 && tokens[i - 1].text == "pub"
+            if after.text == "." && token_at(tokens, i + 3).kind == TokenKind.Ident {
+                check_name(mut diags, next, "pascal", "type name")
+                let method = token_at(tokens, i + 3)
+                check_name(mut diags, method, "snake", "method name")
+                bindings.push(Binding {
+                        name: method.text.clone(),
+                        line: method.line,
+                        col: method.col,
+                        is_function: true,
+                        is_public,
+                })
+            } else {
+                check_name(mut diags, next, "snake", "function name")
+                bindings.push(Binding {
+                        name: next.text.clone(),
+                        line: next.line,
+                        col: next.col,
+                        is_function: true,
+                        is_public,
+                })
+            }
+        } else if tok.kind == TokenKind.Keyword
+        && (tok.text == "struct" || tok.text == "enum"
+            || tok.text == "trait" || tok.text == "type")
+        && next.kind == TokenKind.Ident
+        {
+            check_name(mut diags, next, "pascal", "type name")
+        } else if tok.kind == TokenKind.Keyword && tok.text == "const"
+        && next.kind == TokenKind.Ident
+        {
+            check_name(mut diags, next, "upper", "constant name")
+        } else if tok.kind == TokenKind.Keyword && tok.text == "let"
+        && next.kind == TokenKind.Ident
+        && (after.text == "=" || after.text == ":")
+        {
+            check_name(mut diags, next, "snake", "variable name")
+            bindings.push(Binding {
+                    name: next.text.clone(),
+                    line: next.line,
+                    col: next.col,
+                    is_function: false,
+                    is_public: false,
+            })
+        } else if tok.kind == TokenKind.Keyword && tok.text == "for"
+        && next.kind == TokenKind.Ident
+        && after.text == "in"
+        {
+            check_name(mut diags, next, "snake", "variable name")
+            bindings.push(Binding {
+                    name: next.text.clone(),
+                    line: next.line,
+                    col: next.col,
+                    is_function: false,
+                    is_public: false,
+            })
+        }
+        i = i + 1
+    }
+
+    if config.check_unused || config.check_unused_functions {
+        let k: u64 = 0
+        loop {
+            if k >= bindings.len() { break }
+            let b = bindings[k].clone()
+            let seen = counts.lookup(b.name.clone()) ?? 0
+            if b.is_function {
+                if config.check_unused_functions && !b.is_public
+                && b.name != "main" && seen <= 1
+                && !b.name.starts_with("_")
+                {
+                    push_diag(mut diags, "unused-function", "warning",
+                        b.line, b.col,
+                        "function `${b.name}` is never referenced in this source")
+                }
+            } else if config.check_unused && seen <= 1
+            && !b.name.starts_with("_")
+            {
+                push_diag(mut diags, "unused-variable", "warning", b.line,
+                    b.col, "variable `${b.name}` is never used")
+            }
+            k = k + 1
+        }
+    }
+}
+
+fn diag_before(a: Diagnostic, b: Diagnostic) -> bool {
+    if a.line != b.line { return a.line < b.line }
+    if a.col != b.col { return a.col < b.col }
+    a.rule < b.rule
+}
+
+fn sort_diags(diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let sorted = Vec.new<Diagnostic>()
+    let i: u64 = 0
+    loop {
+        if i >= diags.len() { break }
+        let d = diags[i].clone()
+        let pos = sorted.len()
+        let j: u64 = 0
+        loop {
+            if j >= sorted.len() { break }
+            if diag_before(d, sorted[j]) {
+                pos = j
+                break
+            }
+            j = j + 1
+        }
+        let next_sorted = Vec.new<Diagnostic>()
+        let k: u64 = 0
+        loop {
+            if k >= sorted.len() { break }
+            if k == pos { next_sorted.push(d.clone()) }
+            next_sorted.push(sorted[k].clone())
+            k = k + 1
+        }
+        if pos >= sorted.len() { next_sorted.push(d.clone()) }
+        sorted = next_sorted
+        i = i + 1
+    }
+    sorted
+}
+
+pub fn lint_with(source: str, config: LintConfig) -> Vec<Diagnostic> {
+    let diags = Vec.new<Diagnostic>()
+    lint_lines(source, config, mut diags)
+    lint_tokens(tokenize(source), config, mut diags)
+    sort_diags(diags)
+}
+
+pub fn lint(source: str) -> Vec<Diagnostic> {
+    lint_with(source, LintConfig.default())
+}
+
+pub fn is_clean(source: str) -> bool { lint(source).is_empty() }

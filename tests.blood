@@ -1,0 +1,421 @@
+namespace bloodstack_lint
+
+fn rules_of(source: str) -> str {
+    let diags = lint(source)
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= diags.len() { break }
+        names.push(diags[i].rule.clone())
+        i = i + 1
+    }
+    std.text.join(names, ",")
+}
+
+fn has_rule(source: str, rule: str) -> bool {
+    let diags = lint(source)
+    let i: u64 = 0
+    loop {
+        if i >= diags.len() { break }
+        if diags[i].rule == rule { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn joined_tokens(source: str) -> str {
+    std.text.join(token_texts(source), "|")
+}
+
+// ---------- tokenizer ----------
+
+test "tokenizer kinds and texts" {
+    let tokens = tokenize("let total = 42 + name")
+    assert tokens.len() == 6
+    assert tokens[0].kind == TokenKind.Keyword
+    assert tokens[1].kind == TokenKind.Ident
+    assert tokens[2].text == "="
+    assert tokens[3].kind == TokenKind.Number
+    assert tokens[5].text == "name"
+}
+
+test "tokenizer positions" {
+    let tokens = tokenize("let a = 1\n    let b = 2\n")
+    assert tokens[4].text == "let"
+    assert tokens[4].line == 2
+    assert tokens[4].col == 5
+    assert tokens[5].col == 9
+}
+
+test "tokenizer string keeps braces and markers" {
+    let tokens = tokenize("let s = \"{ TODO } // x\"")
+    assert tokens.len() == 4
+    assert tokens[3].kind == TokenKind.StringLit
+    assert tokens[3].text == "\"{ TODO } // x\""
+    assert tokens[3].terminated
+}
+
+test "tokenizer escaped quote in string" {
+    let tokens = tokenize("let s = \"a \\\" b\" + c")
+    assert tokens.len() == 6
+    assert tokens[3].text == "\"a \\\" b\""
+}
+
+test "tokenizer raw string spans lines" {
+    let tokens = tokenize("let s = r#\"one\ntwo { }\"#\nlet t = 1")
+    assert tokens[3].kind == TokenKind.StringLit
+    assert tokens[3].text.contains("\n")
+    assert tokens[4].text == "let"
+    assert tokens[4].line == 3
+}
+
+test "tokenizer comment is one token" {
+    let tokens = tokenize("let a = 1 // set { a } = 2\nlet b = 2")
+    assert tokens[4].kind == TokenKind.Comment
+    assert tokens[4].text == "// set { a } = 2"
+    assert tokens[5].line == 2
+}
+
+test "tokenizer range and float numbers" {
+    assert joined_tokens("for i in 1..10 { }") == "for|i|in|1|..|10|{|}"
+    assert joined_tokens("let x = 1.5e3") == "let|x|=|1.5e3"
+    assert joined_tokens("let x = 0xFF") == "let|x|=|0xFF"
+}
+
+test "tokenizer operators" {
+    let src = "a == b && c != d || e <= f"
+    assert joined_tokens(src) == "a|==|b|&&|c|!=|d||||e|<=|f"
+    assert joined_tokens("x ?? y?.z") == "x|??|y|?.|z"
+    assert joined_tokens("a..=b") == "a|..=|b"
+}
+
+test "tokenizer unterminated string" {
+    let tokens = tokenize("let s = \"open\nlet t = 1")
+    assert tokens[3].kind == TokenKind.StringLit
+    assert !tokens[3].terminated
+    assert tokens[4].text == "let"
+}
+
+// ---------- lint rules ----------
+
+test "clean source has no diagnostics" {
+    let src = "namespace app\n\npub fn greet(name: str) -> str {\n    \"hi $${name}\"\n}\n"
+    assert lint(src).is_empty()
+    assert is_clean(src)
+}
+
+test "trailing whitespace" {
+    assert has_rule("let a = 1   \nlet b = a\n", "trailing-whitespace")
+}
+
+test "line too long with custom limit" {
+    let config = LintConfig.default()
+    config.max_line_length = 10
+    config.check_unused = false
+    let diags = lint_with("let abcdefghij = 1\n", config)
+    assert diags.len() == 1
+    assert diags[0].rule == "line-too-long"
+    assert diags[0].col == 11
+}
+
+test "tab indentation" {
+    assert has_rule("fn f() {\n\tlet a = 1\n    a\n}\n", "tab-indentation")
+}
+
+test "todo comment and allow flag" {
+    let src = "// TODO revisit this\npub fn f() -> u64 {\n    let a = 1\n    a\n}\n"
+    assert has_rule(src, "todo-comment")
+    let config = LintConfig.default()
+    config.allow_todo = true
+    assert lint_with(src, config).is_empty()
+}
+
+test "todo inside string is not flagged" {
+    let src = "let s = \"TODO\"\nlet t = s\n"
+    assert !has_rule(src, "todo-comment")
+}
+
+test "fixme comment" {
+    assert has_rule("// FIXME broken\n", "todo-comment")
+}
+
+test "naming function and type" {
+    assert has_rule("fn DoWork() { }\n", "naming")
+    assert has_rule("struct my_point { x: u64 }\n", "naming")
+    assert has_rule("enum color { Red }\n", "naming")
+    assert !has_rule("struct MyPoint { x: u64 }\n", "naming")
+}
+
+test "naming variable constant namespace" {
+    assert has_rule("let myValue = 1\nlet x = myValue\n", "naming")
+    assert has_rule("const maxSize: u64 = 3\n", "naming")
+    assert !has_rule("const MAX_SIZE: u64 = 3\n", "naming")
+    assert has_rule("namespace MyApp.core\n", "naming")
+    assert !has_rule("namespace my_app.core\n", "naming")
+}
+
+test "naming method" {
+    let src = "pub fn Engine.render(e: Engine) -> str { \"\" }\n"
+    assert !has_rule(src, "naming")
+    let bad = "pub fn engine.Render(e: engine) -> str { \"\" }\n"
+    assert has_rule(bad, "naming")
+}
+
+test "snake and pascal helpers" {
+    assert is_snake_case("my_value2")
+    assert is_snake_case("_hidden")
+    assert !is_snake_case("myValue")
+    assert !is_snake_case("my__value")
+    assert !is_snake_case("value_")
+    assert is_pascal_case("MyValue2")
+    assert !is_pascal_case("my_value")
+    assert is_upper_snake_case("MAX_SIZE")
+    assert !is_upper_snake_case("MaxSize")
+}
+
+test "unused variable" {
+    assert has_rule("let lonely = 1\n", "unused-variable")
+    let src = "pub fn f() -> u64 {\n    let used = 1\n    let copy = used\n    copy\n}\n"
+    assert !has_rule(src, "unused-variable")
+}
+
+test "underscore binding is exempt from unused" {
+    assert !has_rule("let _scratch = 1\n", "unused-variable")
+    assert !has_rule("let _ = 1\n", "unused-variable")
+}
+
+test "unused loop variable" {
+    let src = "fn f() {\n    for item in xs {\n        g()\n    }\n}\n"
+    assert has_rule(src, "unused-variable")
+}
+
+test "unused check can be turned off" {
+    let config = LintConfig.default()
+    config.check_unused = false
+    assert lint_with("let lonely = 1\n", config).is_empty()
+}
+
+test "unused function is opt in" {
+    let src = "fn helper() -> u64 { 1 }\n"
+    assert !has_rule(src, "unused-function")
+    let config = LintConfig.default()
+    config.check_unused_functions = true
+    let diags = lint_with(src, config)
+    assert diags.len() == 1
+    assert diags[0].rule == "unused-function"
+}
+
+test "public and called functions are not unused" {
+    let config = LintConfig.default()
+    config.check_unused_functions = true
+    let src = "pub fn api() -> u64 { helper() }\nfn helper() -> u64 { 1 }\n"
+    assert lint_with(src, config).is_empty()
+}
+
+test "unneeded semicolon" {
+    assert has_rule("let a = 1;\nlet b = a\n", "unneeded-semicolon")
+    assert !has_rule("let s = \";\"\nlet t = s\n", "unneeded-semicolon")
+}
+
+test "brace spacing" {
+    assert has_rule("fn f(){\n}\n", "brace-spacing")
+    assert has_rule("fn f() { if x { a() }else { b() } }\n", "brace-spacing")
+    assert !has_rule("fn f() {\n}\n", "brace-spacing")
+}
+
+test "final newline" {
+    assert has_rule("let a = 1", "final-newline")
+    assert !has_rule("let a = 1\n", "final-newline")
+}
+
+test "blank line runs" {
+    assert has_rule("let a = 1\n\n\n\nlet b = a\n", "blank-lines")
+    assert !has_rule("let a = 1\n\n\nlet b = a\n", "blank-lines")
+}
+
+test "unterminated string is an error" {
+    let diags = lint("pub fn f() -> str {\n    let s = \"open\n    s\n}\n")
+    assert diags.len() == 1
+    assert diags[0].rule == "unterminated-string"
+    assert diags[0].severity == "error"
+}
+
+test "diagnostics are sorted by position" {
+    let src = "let b = 1   \n// TODO x\nlet a = 2\n"
+    let want = "unused-variable,trailing-whitespace,todo-comment,unused-variable"
+    assert rules_of(src) == want
+}
+
+test "format diagnostic line" {
+    let diags = lint("let lonely = 1\n")
+    let line = format_diagnostic("app.blood", diags[0])
+    assert line.starts_with("app.blood:1:5: warning [unused-variable] ")
+}
+
+// ---------- formatter ----------
+
+test "format indents nested blocks" {
+    let src = "fn f(){\nif x{\ng()\n}else{\nh()\n}\n}\n"
+    let want = "fn f() {\n    if x {\n        g()\n    } else {\n        h()\n    }\n}\n"
+    assert format(src) == want
+}
+
+test "format operator and comma spacing" {
+    assert format("let x=1+2*3\n") == "let x = 1 + 2 * 3\n"
+    assert format("f(a,b,c)\n") == "f(a, b, c)\n"
+    assert format("let ok=a==b&&c!=d\n") == "let ok = a == b && c != d\n"
+}
+
+test "format strips trailing whitespace and tabs" {
+    assert format("fn f() {\n\tlet a = 1   \n    a\n}\n")
+    == "fn f() {\n    let a = 1\n    a\n}\n"
+}
+
+test "format collapses blank lines and ends with newline" {
+    assert format("\n\nlet a = 1\n\n\n\nlet b = a")
+    == "let a = 1\n\nlet b = a\n"
+}
+
+test "format normalizes crlf" {
+    assert format("let a = 1\r\nlet b = a\r\n") == "let a = 1\nlet b = a\n"
+}
+
+test "format keeps string and comment contents" {
+    let src = "fn f(){\nlet s=\"{  keep   me }\"\n// keep { this }  spacing\ng(s)\n}\n"
+    let want = "fn f() {\n    let s = \"{  keep   me }\"\n"
+    want.push("    // keep { this }  spacing\n    g(s)\n}\n")
+    assert format(src) == want
+}
+
+test "format keeps raw string lines verbatim" {
+    let src = "fn f(){\nlet s=r#\"one\n   two { }\nthree\"#\ng(s)\n}\n"
+    let want = "fn f() {\nlet s=r#\"one\n   two { }\nthree\"#\n    g(s)\n}\n"
+    assert format(src) == want
+    assert format(want) == want
+}
+
+test "format generics and comparisons" {
+    assert format("let xs:Vec<Vec<u64>>=Vec.new<u64>()\n")
+    == "let xs: Vec<Vec<u64>> = Vec.new<u64>()\n"
+    assert format("let ok = a < b\n") == "let ok = a < b\n"
+}
+
+test "format ranges dots and labels" {
+    assert format("for i in 1..10{g(i)}\n") == "for i in 1..10 { g(i) }\n"
+    assert format("let v=std.text.join(xs,\",\")\n")
+    == "let v = std.text.join(xs, \",\")\n"
+    assert format("list(\"ab\",offset:5)\n") == "list(\"ab\", offset: 5)\n"
+}
+
+test "format match arms" {
+    let src = "match x{\n.Some(v)=>v,\n.None=>0,\n}\n"
+    let want = "match x {\n    .Some(v) => v,\n    .None => 0,\n}\n"
+    assert format(src) == want
+}
+
+test "format struct literal and update" {
+    assert format("let p=Point{x:1,y:2}\n") == "let p = Point { x: 1, y: 2 }\n"
+    assert format("let q=Point{n:6,..old}\n") == "let q = Point { n: 6, ..old }\n"
+}
+
+test "format unary operators" {
+    assert format("let a=-1\nlet b=!flag\nlet c=x*-y\n")
+    == "let a = -1\nlet b = !flag\nlet c = x * -y\n"
+}
+
+test "format continuation line" {
+    let src = "let total = first +\nsecond\nlet out = total\n"
+    let want = "let total = first +\n    second\nlet out = total\n"
+    assert format(src) == want
+}
+
+test "format paren continuation" {
+    let src = "let out = compute(\nfirst,\nsecond)\n"
+    let want = "let out = compute(\n    first,\n    second)\n"
+    assert format(src) == want
+}
+
+test "format empty and blank input" {
+    assert format("") == ""
+    assert format("\n\n\n") == ""
+    assert is_formatted("")
+}
+
+test "format custom indent width" {
+    let config = LintConfig.default()
+    config.indent_width = 2
+    assert format_with("fn f(){\ng()\n}\n", config)
+    == "fn f() {\n  g()\n}\n"
+}
+
+test "formatted output lints clean of style rules" {
+    let src = "namespace app\n\npub fn main(){\nlet total=1+2\n"
+    src.push("std.sys.Stdio.write_out(\"$${total}\\n\")\n}\n")
+    let formatted = format(src)
+    assert lint(formatted).is_empty()
+    assert is_formatted(formatted)
+}
+
+fn messy_samples() -> Vec<str> {
+    let samples = Vec.new<str>()
+    samples.push("fn f(){\nif x{\ng( 1,2 )\n}else{\nh()\n}\n}\n")
+    samples.push("namespace app\n\npub struct Point{\npub x:u64\npub y:u64\n}\n")
+    samples.push("let xs=[1,2,3]\nlet m=Map.new<str,u64>()\nm.insert(\"a\",1)\n")
+    samples.push("match r{\n.Ok(v)=>v.clone(),\n.Err(m)=>\"err: $${m}\",\n}\n")
+    samples.push("fn f(){\nlet s=\"{ not a block }\"\n// } nor this\ng(s)\n}\n")
+    samples.push("let total=compute(first,\nsecond,\nthird)\n")
+    samples.push("for i in 0..n{\nif i%2==0{\nemit(i)\n}\n}\n")
+    samples.push("let f={x=>x+1}\nlet y=f(2)\n")
+    samples.push("\n\n\nlet a=1   \n\n\nlet b=a\n\n")
+    samples.push("pub fn Engine.render(e:Engine)->str{\n\"\"\n}\n")
+    samples
+}
+
+test "format is idempotent" {
+    let samples = messy_samples()
+    let i: u64 = 0
+    loop {
+        if i >= samples.len() { break }
+        let once = format(samples[i])
+        assert format(once) == once
+        i = i + 1
+    }
+}
+
+test "format preserves the token stream" {
+    let samples = messy_samples()
+    let i: u64 = 0
+    loop {
+        if i >= samples.len() { break }
+        assert joined_tokens(format(samples[i])) == joined_tokens(samples[i])
+        i = i + 1
+    }
+}
+
+test "interpolated name counts as used" {
+    let src = "pub fn f() -> str {\n    let total = 3\n    \"sum $${total} and $$total\"\n}\n"
+    assert !has_rule(src, "unused-variable")
+}
+
+test "format variant and spread spacing" {
+    assert format("let x=.Some(1)\n") == "let x = .Some(1)\n"
+    assert format("f(a,.None)\n") == "f(a, .None)\n"
+}
+
+test "tokenizer interpolation with nested string" {
+    let src = "let s = \"$${join(xs, \", \")}\"\n"
+    let tokens = tokenize(src)
+    assert tokens.len() == 4
+    assert tokens[3].kind == TokenKind.StringLit
+    assert tokens[3].terminated
+    assert format(src) == src
+}
+
+test "format dot after brace and keyword name" {
+    assert format("fn f() -> Value { .Text(s) }\n")
+    == "fn f() -> Value { .Text(s) }\n"
+    assert format("let ok = from.is_empty()\n")
+    == "let ok = from.is_empty()\n"
+    assert format("let xs: Vec<(str, u64)> = Vec.new<(str, u64)>()\n")
+    == "let xs: Vec<(str, u64)> = Vec.new<(str, u64)>()\n"
+}

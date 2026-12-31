@@ -1,0 +1,8 @@
+namespace app
+
+pub fn main(){
+let total=1+2
+let unused_thing = 2   
+// TODO print the total
+std.sys.Stdio.write_out("${total}\n")
+}

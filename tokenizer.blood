@@ -1,0 +1,333 @@
+namespace bloodstack_lint
+
+// Tokenizer for Blood source.
+//
+// The scanner is byte based and total: every input produces a token
+// stream, including source with unterminated strings. Whitespace is
+// skipped, but each token records its 1-based line, 1-based byte
+// column, and byte offset, so callers can recover exact positions.
+// String and comment contents are single tokens, which keeps braces
+// and markers inside them out of every later rule.
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Ident
+    Keyword
+    Number
+    StringLit
+    Comment
+    Punct
+}
+
+pub struct Token {
+    pub kind: TokenKind
+    pub text: str
+    pub line: u64
+    pub col: u64
+    pub offset: u64
+    pub terminated: bool
+}
+
+pub fn is_keyword(word: str) -> bool {
+    match word {
+        "as" => true,
+        "async" => true,
+        "await" => true,
+        "bench" => true,
+        "break" => true,
+        "catch" => true,
+        "const" => true,
+        "continue" => true,
+        "defer" => true,
+        "else" => true,
+        "ensures" => true,
+        "enum" => true,
+        "errdefer" => true,
+        "fail" => true,
+        "fails" => true,
+        "false" => true,
+        "fn" => true,
+        "for" => true,
+        "from" => true,
+        "if" => true,
+        "impl" => true,
+        "in" => true,
+        "is" => true,
+        "layer" => true,
+        "let" => true,
+        "linear" => true,
+        "loop" => true,
+        "match" => true,
+        "move" => true,
+        "mut" => true,
+        "namespace" => true,
+        "needs" => true,
+        "priv" => true,
+        "provide" => true,
+        "pub" => true,
+        "requires" => true,
+        "return" => true,
+        "select" => true,
+        "service" => true,
+        "spawn" => true,
+        "struct" => true,
+        "test" => true,
+        "trait" => true,
+        "true" => true,
+        "try" => true,
+        "type" => true,
+        "view" => true,
+        "where" => true,
+        "while" => true,
+        _ => false,
+    }
+}
+
+fn is_space_byte(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn is_digit_byte(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn byte_at(s: str, i: u64) -> u8 {
+    if i >= s.len() { 0 } else { s.byte(i) }
+}
+
+// Length of the multi-byte punctuation starting at i, or 0.
+fn punct_len(s: str, i: u64) -> u64 {
+    let rest = s[i..s.len()]
+    if rest.starts_with("..=") || rest.starts_with("...") { return 3 }
+    let two = [
+        "..", "==", "!=", "<=", ">=", "&&", "||", "->", "=>", "+=", "-=",
+        "*=", "/=", "%=", "??", "?.", "::", "<<", ">>", "**", "&=", "|=",
+        "^=",
+    ]
+    let k: u64 = 0
+    loop {
+        if k >= two.len() { break }
+        if rest.starts_with(two[k]) { return 2 }
+        k = k + 1
+    }
+    0
+}
+
+// Scan a quoted string starting at the opening quote. Returns the
+// offset just past the token and whether the closing quote was found.
+// Interpolation is tracked: inside ${ ... } the scanner is in code
+// mode, where nested strings and braces are handled, so a quote or
+// brace inside an interpolation never ends the outer string early.
+fn scan_string(s: str, start: u64) -> (u64, bool) {
+    let i = start + 1
+    let depth: u64 = 0
+    loop {
+        if i >= s.len() { return (i, false) }
+        let b = s.byte(i)
+        if depth == 0 {
+            if b == 92 {
+                i = i + 2
+            } else if b == 34 {
+                return (i + 1, true)
+            } else if b == 10 {
+                return (i, false)
+            } else if b == 36 && byte_at(s, i + 1) == 36 {
+                i = i + 2
+            } else if b == 36 && byte_at(s, i + 1) == 123 {
+                depth = 1
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+        } else if b == 34 {
+            let nested = scan_string(s, i)
+            if !nested.1 { return (nested.0, false) }
+            i = nested.0
+        } else if raw_string_hashes(s, i) > 0 {
+            let nested = scan_raw_string(s, i, raw_string_hashes(s, i))
+            if !nested.1 { return (nested.0, false) }
+            i = nested.0
+        } else if b == 123 {
+            depth = depth + 1
+            i = i + 1
+        } else if b == 125 {
+            depth = depth - 1
+            i = i + 1
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+// Scan a raw string r#"..."# (any hash count). The caller has checked
+// that s[start] is `r` and a quote follows the hashes.
+fn scan_raw_string(s: str, start: u64, hashes: u64) -> (u64, bool) {
+    let i = start + 1 + hashes + 1
+    loop {
+        if i >= s.len() { return (i, false) }
+        if s.byte(i) == 34 {
+            let seen: u64 = 0
+            loop {
+                if seen >= hashes { break }
+                if byte_at(s, i + 1 + seen) != 35 { break }
+                seen = seen + 1
+            }
+            if seen == hashes { return (i + 1 + hashes, true) }
+        }
+        i = i + 1
+    }
+}
+
+fn raw_string_hashes(s: str, start: u64) -> u64 {
+    if byte_at(s, start) != 114 { return 0 }
+    let i = start + 1
+    let hashes: u64 = 0
+    loop {
+        if byte_at(s, i) != 35 { break }
+        hashes = hashes + 1
+        i = i + 1
+    }
+    if hashes > 0 && byte_at(s, i) == 34 { hashes } else { 0 }
+}
+
+fn scan_number(s: str, start: u64) -> u64 {
+    let i = start
+    if byte_at(s, i) == 48
+    && (byte_at(s, i + 1) == 120 || byte_at(s, i + 1) == 88
+        || byte_at(s, i + 1) == 98 || byte_at(s, i + 1) == 111)
+    {
+        i = i + 2
+        loop {
+            let b = byte_at(s, i)
+            if is_ident_byte(b) { i = i + 1 } else { break }
+        }
+        return i
+    }
+    loop {
+        let b = byte_at(s, i)
+        if is_digit_byte(b) || b == 95 { i = i + 1 } else { break }
+    }
+    // Fraction: a dot only joins the number when a digit follows it,
+    // so ranges like 1..10 keep their `..` operator.
+    if byte_at(s, i) == 46 && is_digit_byte(byte_at(s, i + 1)) {
+        i = i + 1
+        loop {
+            let b = byte_at(s, i)
+            if is_digit_byte(b) || b == 95 { i = i + 1 } else { break }
+        }
+    }
+    let e = byte_at(s, i)
+    if e == 101 || e == 69 {
+        let j = if byte_at(s, i + 1) == 43 || byte_at(s, i + 1) == 45 {
+            i + 2
+        } else {
+            i + 1
+        }
+        if is_digit_byte(byte_at(s, j)) {
+            i = j
+            loop {
+                let b = byte_at(s, i)
+                if is_digit_byte(b) || b == 95 { i = i + 1 } else { break }
+            }
+        }
+    }
+    // Type suffix such as the u64 in 100u64.
+    loop {
+        let b = byte_at(s, i)
+        if is_ident_byte(b) { i = i + 1 } else { break }
+    }
+    i
+}
+
+pub fn tokenize(source: str) -> Vec<Token> {
+    let tokens = Vec.new<Token>()
+    let i: u64 = 0
+    let line: u64 = 1
+    let line_start: u64 = 0
+    loop {
+        if i >= source.len() { break }
+        let b = source.byte(i)
+        if is_space_byte(b) {
+            if b == 10 {
+                line = line + 1
+                line_start = i + 1
+            }
+            i = i + 1
+            continue
+        }
+        let start = i
+        let tok_line = line
+        let tok_col = i - line_start + 1
+        let kind = TokenKind.Punct
+        let terminated = true
+        if b == 47 && byte_at(source, i + 1) == 47 {
+            kind = TokenKind.Comment
+            loop {
+                if i >= source.len() || source.byte(i) == 10 { break }
+                i = i + 1
+            }
+        } else if b == 34 {
+            kind = TokenKind.StringLit
+            let scanned = scan_string(source, i)
+            i = scanned.0
+            terminated = scanned.1
+        } else if raw_string_hashes(source, i) > 0 {
+            kind = TokenKind.StringLit
+            let scanned = scan_raw_string(source, i, raw_string_hashes(source, i))
+            i = scanned.0
+            terminated = scanned.1
+        } else if is_ident_start(b) {
+            loop {
+                if i >= source.len() || !is_ident_byte(source.byte(i)) { break }
+                i = i + 1
+            }
+            let word = source[start..i]
+            kind = if is_keyword(word) { TokenKind.Keyword } else { TokenKind.Ident }
+        } else if is_digit_byte(b) {
+            kind = TokenKind.Number
+            i = scan_number(source, i)
+        } else {
+            let plen = punct_len(source, i)
+            i = i + if plen > 0 { plen } else { 1 }
+        }
+        // Advance the line counter over any newlines inside the token
+        // (raw strings can span lines).
+        let j = start
+        loop {
+            if j >= i { break }
+            if source.byte(j) == 10 {
+                line = line + 1
+                line_start = j + 1
+            }
+            j = j + 1
+        }
+        tokens.push(Token {
+                kind,
+                text: source[start..i].clone(),
+                line: tok_line,
+                col: tok_col,
+                offset: start,
+                terminated,
+        })
+    }
+    tokens
+}
+
+// The token texts in order, whitespace excluded. Comparing this
+// before and after formatting proves the formatter only moved
+// whitespace around.
+pub fn token_texts(source: str) -> Vec<str> {
+    let tokens = tokenize(source)
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= tokens.len() { break }
+        out.push(tokens[i].text.clone())
+        i = i + 1
+    }
+    out
+}
