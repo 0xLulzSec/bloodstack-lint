@@ -26,6 +26,8 @@ fn usage() -> str {
     out.push("  --allow-todo        do not report TODO-style comments\n")
     out.push("  --no-unused         do not report unused variables\n")
     out.push("  --unused-functions  also report unreferenced private functions\n")
+    out.push("  --reflow            with --format/--write/--check, also join\n")
+    out.push("                      and split lines to --max-line-length\n")
     out.push("  --                  treat the rest as FILEs\n")
     out.push("  --version           print the version\n")
     out.push("  --help, -h          print this help\n")
@@ -88,6 +90,7 @@ struct Options {
     files: Vec<str>
     config: LintConfig
     display_width: bool
+    reflow: bool
     error: str
 }
 
@@ -97,6 +100,7 @@ fn parse_args(args: Vec<str>) -> Options {
     let files = Vec.new<str>()
     let config = LintConfig.default()
     let display_width = false
+    let reflow = false
     let error = "".clone()
     let options_done = false
     let i: u64 = 0
@@ -123,6 +127,8 @@ fn parse_args(args: Vec<str>) -> Options {
             mode = wanted
         } else if arg == "--display-width" {
             display_width = true
+        } else if arg == "--reflow" {
+            reflow = true
         } else if arg == "--allow-todo" {
             config.allow_todo = true
         } else if arg == "--no-unused" {
@@ -171,6 +177,9 @@ fn parse_args(args: Vec<str>) -> Options {
     if error.is_empty() && display_width && mode != "lint" {
         error = "--display-width only applies to lint mode".clone()
     }
+    if error.is_empty() && reflow && mode == "lint" {
+        error = "--reflow needs --format, --write, or --check".clone()
+    }
     if error.is_empty() && mode == "format" && files.len() > 1 {
         error = "--format takes at most one FILE".clone()
     }
@@ -191,7 +200,7 @@ fn parse_args(args: Vec<str>) -> Options {
             error = "--write cannot write stdin (-)".clone()
         }
     }
-    Options { mode, files, config, display_width, error }
+    Options { mode, files, config, display_width, reflow, error }
 }
 
 // The CLI already refuses input over MAX_INPUT_BYTES while
@@ -200,9 +209,13 @@ fn parse_args(args: Vec<str>) -> Options {
 // an input error (exit 2), never a silent clean result.
 fn formatted_capped(
     source: str,
-    config: LintConfig,
+    opts: Options,
 ) -> Result<str, str> {
-    format_capped(source, config, MAX_INPUT_BYTES)
+    if opts.reflow {
+        return format_reflow_capped(source, opts.config,
+            MAX_INPUT_BYTES)
+    }
+    format_capped(source, opts.config, MAX_INPUT_BYTES)
 }
 
 fn linted_capped(
@@ -253,7 +266,7 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             }
         }
         if opts.mode == "format" || opts.mode == "check" {
-            let formatted = match formatted_capped(input, opts.config) {
+            let formatted = match formatted_capped(input, opts) {
                 .Ok(text) => text,
                 .Err(msg) => {
                     std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
@@ -285,6 +298,52 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return 1
     }
 
+    // Several FILEs are one package: a private helper, constant,
+    // field, or variant used from another FILE is not unused.
+    // Each input was already size-capped while reading.
+    if opts.mode == "lint" && opts.files.len() > 1 {
+        let package_files = Vec.new<SourceFile>()
+        let f: u64 = 0
+        loop {
+            if f >= opts.files.len() { break }
+            let path = opts.files[f].clone()
+            let input = match if path == "-" {
+                read_stdin()
+            } else {
+                read_file(path)
+            } {
+                .Ok(text) => text,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
+                    return 2
+                }
+            }
+            if path == "-" { path = "<stdin>".clone() }
+            package_files.push(SourceFile {
+                    path,
+                    source: input,
+            })
+            f = f + 1
+        }
+        let mode = if opts.display_width {
+            LineLengthMode.DisplayWidth
+        } else {
+            LineLengthMode.Codepoints
+        }
+        let found = lint_package_with_mode(package_files,
+            opts.config, mode)
+        let d: u64 = 0
+        loop {
+            if d >= found.len() { break }
+            let line = format_diagnostic(found[d].path.clone(),
+                found[d].diagnostic.clone())
+            std.sys.Stdio.write_out("${line}\n") ?? ()
+            d = d + 1
+        }
+        if found.is_empty() { return 0 }
+        return 1
+    }
+
     let status: u8 = 0
     let f: u64 = 0
     loop {
@@ -299,7 +358,7 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         }
         if path == "-" { path = "<stdin>".clone() }
         if opts.mode == "format" {
-            match formatted_capped(input, opts.config) {
+            match formatted_capped(input, opts) {
                 .Ok(text) => {
                     std.sys.Stdio.write_out(text) ?? ()
                 }
@@ -309,7 +368,7 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 }
             }
         } else if opts.mode == "write" {
-            let formatted = match formatted_capped(input, opts.config) {
+            let formatted = match formatted_capped(input, opts) {
                 .Ok(text) => text,
                 .Err(msg) => {
                     std.sys.Stdio.eprintln("bloodstack-lint: ${msg}")
@@ -326,7 +385,7 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 }
             }
         } else if opts.mode == "check" {
-            match formatted_capped(input, opts.config) {
+            match formatted_capped(input, opts) {
                 .Ok(text) => {
                     if text != input {
                         std.sys.Stdio.write_out(

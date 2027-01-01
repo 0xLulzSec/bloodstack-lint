@@ -512,3 +512,287 @@ pub fn is_formatted_capped(
     }
     .Ok(is_formatted(source))
 }
+
+// ---------- reflow formatter ----------
+//
+// format_with above is the safe whitespace subset: it never
+// joins or splits lines. format_reflow_with is the opt-in
+// reflow pass on top of it. It joins a continuation line onto
+// the line before it when that line ends with an operator and
+// the joined line fits max_line_length, and it splits a line
+// longer than max_line_length at a comma inside brackets or
+// before a binary operator or a method-chain dot, choosing the
+// split closest to the middle so nesting stays shallow. It
+// never adds, removes, or reorders tokens, never touches the
+// inside of a string or comment, and leaves a line alone when
+// it carries a comment, a multi-line or unterminated literal,
+// or no safe split point. The result is run back through
+// format_with and the whole pass repeats until it is a fixed
+// point, so reflow output is idempotent and token-preserving;
+// if no fixed point is reached within a bounded number of
+// passes, the plain format_with result is returned instead of
+// an oscillating reflow (fail closed).
+
+fn line_has_comment_or_literal_span(line: str) -> bool {
+    let tokens = tokenize(line)
+    let i: u64 = 0
+    loop {
+        if i >= tokens.len() { break }
+        if tokens[i].kind == TokenKind.Comment { return true }
+        if !tokens[i].terminated { return true }
+        if tokens[i].text.contains("\n") { return true }
+        if tokens[i].text.contains("\r") { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn leading_indent(line: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= line.len() || line.byte(i) != 32 { break }
+        i = i + 1
+    }
+    line[0..i].clone()
+}
+
+fn is_reflow_operator(text: str) -> bool {
+    match text {
+        "&&" => true,
+        "||" => true,
+        "+" => true,
+        "-" => true,
+        "*" => true,
+        "/" => true,
+        "%" => true,
+        "==" => true,
+        "!=" => true,
+        "<=" => true,
+        ">=" => true,
+        "??" => true,
+        "." => true,
+        _ => false,
+    }
+}
+
+// Split one token run into lines of at most limit columns where
+// a safe split point exists. Depth bounds the recursion; a run
+// with no safe split point is returned as one line, however
+// long, rather than being cut inside a token.
+fn reflow_split_tokens(
+    tokens: Vec<Token>,
+    indent: str,
+    limit: u64,
+    config: LintConfig,
+    depth: u64,
+) -> Vec<str> {
+    let rendered = "${indent}${render_line(tokens.clone())}"
+    let out = Vec.new<str>()
+    if char_len(rendered) <= limit || depth >= 64
+    || tokens.len() < 3 || tokens.len() > 4096
+    {
+        out.push(rendered)
+        return out
+    }
+    // Approximate rendered length of each prefix, for choosing
+    // the split closest to the middle of the line.
+    let total: u64 = 0
+    let t: u64 = 0
+    loop {
+        if t >= tokens.len() { break }
+        total = total + tokens[t].text.len() + 1
+        t = t + 1
+    }
+    let best: u64 = 0
+    let best_gap = total
+    let bracket_depth: u64 = 0
+    let prefix: u64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= tokens.len() { break }
+        let tok = tokens[k].clone()
+        if k > 0 {
+            let prev = tokens[k - 1].clone()
+            let after_comma = prev.text == ","
+            && bracket_depth > 0
+            let before_operator = is_reflow_operator(tok.text)
+            && is_value_end(prev)
+            if after_comma || before_operator {
+                let gap = if prefix * 2 > total {
+                    prefix * 2 - total
+                } else {
+                    total - prefix * 2
+                }
+                if gap < best_gap {
+                    best_gap = gap
+                    best = k
+                }
+            }
+        }
+        if tok.text == "(" || tok.text == "["
+        || tok.text == "{"
+        {
+            bracket_depth = bracket_depth + 1
+        } else if tok.text == ")" || tok.text == "]"
+        || tok.text == "}"
+        {
+            if bracket_depth > 0 {
+                bracket_depth = bracket_depth - 1
+            }
+        }
+        prefix = prefix + tok.text.len() + 1
+        k = k + 1
+    }
+    if best == 0 {
+        out.push(rendered)
+        return out
+    }
+    let left = Vec.new<Token>()
+    let right = Vec.new<Token>()
+    let i: u64 = 0
+    loop {
+        if i >= tokens.len() { break }
+        if i < best {
+            left.push(tokens[i].clone())
+        } else {
+            right.push(tokens[i].clone())
+        }
+        i = i + 1
+    }
+    let left_lines = reflow_split_tokens(left, indent.clone(),
+        limit, config, depth + 1)
+    let l: u64 = 0
+    loop {
+        if l >= left_lines.len() { break }
+        out.push(left_lines[l].clone())
+        l = l + 1
+    }
+    let deeper = "${indent}${indent_str(config.indent_width, 1)}"
+    let right_lines = reflow_split_tokens(right, deeper,
+        limit, config, depth + 1)
+    let r: u64 = 0
+    loop {
+        if r >= right_lines.len() { break }
+        out.push(right_lines[r].clone())
+        r = r + 1
+    }
+    out
+}
+
+fn reflow_split_line(
+    line: str,
+    limit: u64,
+    config: LintConfig,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    if char_len(line) <= limit
+    || line_has_comment_or_literal_span(line)
+    {
+        out.push(line.clone())
+        return out
+    }
+    reflow_split_tokens(tokenize(line), leading_indent(line),
+        limit, config, 0)
+}
+
+// Join operator-continuation lines that fit on one line. A
+// line carrying a comment or a literal span is never joined,
+// and neither is the line after it.
+fn reflow_join_lines(lines: Vec<str>, limit: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() { break }
+        let current = lines[i].clone()
+        loop {
+            if i + 1 >= lines.len() { break }
+            let next = lines[i + 1].clone()
+            if current.trim().is_empty()
+            || next.trim().is_empty()
+            || line_has_comment_or_literal_span(current)
+            || line_has_comment_or_literal_span(next)
+            || !ends_with_operator(tokenize(current))
+            {
+                break
+            }
+            let joined = "${current} ${next.trim()}"
+            if char_len(joined) > limit { break }
+            current = joined
+            i = i + 1
+        }
+        out.push(current)
+        i = i + 1
+    }
+    out
+}
+
+pub fn format_reflow_with(
+    source: str,
+    config: LintConfig,
+) -> str {
+    let base = format_with(source, config)
+    let tokens = tokenize(base)
+    let u: u64 = 0
+    loop {
+        if u >= tokens.len() { break }
+        if !tokens[u].terminated { return base }
+        u = u + 1
+    }
+    let bom = base.starts_with("\u{feff}")
+    let current = if bom {
+        base[3..base.len()].clone()
+    } else {
+        base.clone()
+    }
+    let limit = effective_max_line_length(config)
+    let pass: u64 = 0
+    loop {
+        if pass >= 8 { return base }
+        pass = pass + 1
+        let lines = split_source_lines(current).0
+        let joined = reflow_join_lines(lines, limit)
+        let next = "".clone()
+        let i: u64 = 0
+        loop {
+            if i >= joined.len() { break }
+            let pieces = reflow_split_line(joined[i].clone(),
+                limit, config)
+            let p: u64 = 0
+            loop {
+                if p >= pieces.len() { break }
+                next.push(pieces[p])
+                next.push("\n")
+                p = p + 1
+            }
+            i = i + 1
+        }
+        let formatted = format_with(next, config)
+        if formatted == current {
+            if bom { return "\u{feff}${current}" }
+            return current
+        }
+        current = formatted
+    }
+    base
+}
+
+pub fn format_reflow(source: str) -> str {
+    format_reflow_with(source, LintConfig.default())
+}
+
+pub fn is_formatted_reflow(source: str) -> bool {
+    format_reflow(source) == source
+}
+
+// Capped reflow for untrusted source: oversized input is
+// refused, never truncated into a partial formatting.
+pub fn format_reflow_capped(
+    source: str,
+    config: LintConfig,
+    max_bytes: u64,
+) -> Result<str, str> {
+    if !input_within_cap(source, max_bytes) {
+        return .Err(input_too_large_error(source, max_bytes))
+    }
+    .Ok(format_reflow_with(source, config))
+}
