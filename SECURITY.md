@@ -11,6 +11,7 @@ GitHub private vulnerability reporting / security advisory flow
 rather than a public issue, so a fix can ship before details are
 public. Include the affected version, the Blood toolchain version,
 and a minimal reproduction.
+Alternatively, email <anonymous@rebirth666.com>.
 
 Maintainer capacity is a single person: acknowledgement may take up
 to 7 days, confirmation up to 14 days, and a fix up to 90 days for
